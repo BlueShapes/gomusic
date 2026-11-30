@@ -26,6 +26,8 @@ const (
 	LoopQueue
 )
 
+const defaultVolume = 100
+
 // Voice is the part of the bot the player needs: get me a live conn.
 type Voice interface {
 	Join(ctx context.Context, guildID, channelID snowflake.ID) (voice.Conn, error)
@@ -66,7 +68,7 @@ type Player struct {
 
 func New(guildID snowflake.ID, v Voice, cache PlaybackSource, log *slog.Logger) *Player {
 	lifetime, cancel := context.WithCancel(context.Background())
-	return &Player{guildID: guildID, voice: v, cache: cache, log: log, volume: 100, lifetime: lifetime, cancelLife: cancel}
+	return &Player{guildID: guildID, voice: v, cache: cache, log: log, volume: defaultVolume, lifetime: lifetime, cancelLife: cancel}
 }
 
 // playback is the one reserved queue item allowed to prepare for a player.
@@ -561,10 +563,8 @@ func (p *Player) Seek(d time.Duration) error {
 	return source.Seek(d)
 }
 
-// SetVolume sets the volume in percent (0-200). Playback at 100% avoids all
-// audio processing; anything else costs a decode+encode per frame.
-func (p *Player) SetVolume(percent int) {
-	percent = max(0, min(percent, 200))
+// setVolume applies the guild setting to the current and subsequent tracks.
+func (p *Player) setVolume(percent int) {
 	p.mu.Lock()
 	p.volume = percent
 	source := p.provider

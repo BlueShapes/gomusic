@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -80,7 +81,10 @@ func New(cfg config.Config, log *slog.Logger) (*Bot, error) {
 		return nil, fmt.Errorf("create client: %w", err)
 	}
 	b := &Bot{cfg: cfg, Client: client, Log: log, YtDlp: yt, Cache: audioCache, voiceOps: make(map[snowflake.ID]*guildVoiceOp)}
-	b.Players = player.NewManager(b, audioCache, log)
+	b.Players, err = player.NewManager(b, audioCache, log, filepath.Join("state", "volumes.json"))
+	if err != nil {
+		return nil, err
+	}
 	return b, nil
 }
 

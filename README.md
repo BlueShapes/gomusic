@@ -73,7 +73,7 @@ Musicord の設定を移すときは、`[discord]` の `token` と `guildId` を
 | `/pause` | 一時停止／再開 |
 | `/skip` | 現在の曲をスキップ |
 | `/seek <位置>` | `90` / `1:30` / `1:02:03`（絶対指定のみ）|
-| `/volume [percent]` | 省略すると現在の音量を表示。0〜200 を指定すると変更。100% は無変換 |
+| `/volume [percent]` | 省略すると現在の音量を表示。0〜200 を指定すると Discord サーバーごとに変更・保存。既定値の100%は無変換 |
 | `/nowplaying` (`/np`) | 曲名・再生位置・投稿者・次の曲。ライブ配信は経過時間を表示 |
 | `/queue [page]` (`/q`) | 待機中の曲を 10 件ずつ表示。実行者が「前へ」「次へ」でページを移動 |
 | `/shuffle` `/clear` `/loop <off\|queue>` | キューの操作 |
@@ -94,7 +94,8 @@ $EDITOR data/config.toml          # token と guild_ids を書く
 docker compose up -d
 ```
 
-状態は `./data` に集約されます（`data/config.toml` と `data/cache/`）。
+状態は `./data` に集約されます（`data/config.toml`、`data/cache/`、`data/state/volumes.json`）。
+保存した音量は VC から切断したり Bot を再起動したりしても引き継ぎます。
 Linux で uid が 1000 でない場合は `sudo chown -R 1000:1000 data` が必要です。
 
 手元でビルドしたイメージを使う場合は、タグを指定して起動します。
@@ -125,7 +126,7 @@ go run ./cmd/audioprobe -play cache/<id>.ogg -seek 1m30s
 
 - 録音済みの曲は、キャッシュ生成が完了してから再生を開始します。長尺の曲では待ち時間が長くなります。
 - ライブ配信はシークと繰り返し再生に対応していません。配信の検出と取得は yt-dlp の対応状況に依存します。
-- 音量とキューはメモリ上に保持し、切断や再起動でリセットします。
+- キューはメモリ上に保持し、切断や再起動でリセットします。
 
 ## ライセンス
 

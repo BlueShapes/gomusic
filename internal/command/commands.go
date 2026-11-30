@@ -415,20 +415,28 @@ func handleSeek(b *bot.Bot) handler.SlashCommandHandler {
 
 func handleVolume(b *bot.Bot) handler.SlashCommandHandler {
 	return func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
-		p, err := activePlayer(b, e)
-		if err != nil {
+		if _, err := activePlayer(b, e); err != nil {
 			return activePlayerError(err)
 		}
-		return e.CreateMessage(discord.MessageCreate{Content: volumeResponse(p, data)})
+		guildID := *e.GuildID()
+		message, err := volumeResponse(b.Players, guildID, data)
+		if err != nil {
+			b.Log.Error("save guild volume", "guild_id", guildID, "err", err)
+			return reply(e, "音量の保存に失敗しました。")
+		}
+		return e.CreateMessage(discord.MessageCreate{Content: message})
 	}
 }
 
-func volumeResponse(p *player.Player, data discord.SlashCommandInteractionData) string {
+func volumeResponse(players *player.Manager, guildID snowflake.ID, data discord.SlashCommandInteractionData) (string, error) {
 	if percent, provided := data.OptInt("percent"); provided {
-		p.SetVolume(percent)
-		return fmt.Sprintf("音量を %d%% にしました。", p.Volume())
+		applied, err := players.SetVolume(guildID, percent)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("音量を %d%% にしました。", applied), nil
 	}
-	return fmt.Sprintf("現在の音量は %d%% です。", p.Volume())
+	return fmt.Sprintf("現在の音量は %d%% です。", players.Volume(guildID)), nil
 }
 
 func handleJoin(b *bot.Bot) handler.SlashCommandHandler {

@@ -3,6 +3,7 @@ package command
 import (
 	"encoding/json"
 	"log/slog"
+	"path/filepath"
 	"testing"
 
 	"github.com/blueshapes/gomusic/internal/player"
@@ -29,20 +30,24 @@ func TestVolumeCommandHasAnOptionalPercent(t *testing.T) {
 }
 
 func TestVolumeQueryPreservesTheValueAndZeroCanStillBeSet(t *testing.T) {
-	p := player.New(1, nil, nil, slog.Default())
-	t.Cleanup(p.Stop)
-	p.SetVolume(75)
+	players, err := player.NewManager(nil, nil, slog.Default(), filepath.Join(t.TempDir(), "volumes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := players.SetVolume(1, 75); err != nil {
+		t.Fatal(err)
+	}
 
 	query := discord.SlashCommandInteractionData{}
-	if got := volumeResponse(p, query); got != "現在の音量は 75% です。" || p.Volume() != 75 {
-		t.Fatalf("query response = %q, volume = %d", got, p.Volume())
+	if got, err := volumeResponse(players, 1, query); err != nil || got != "現在の音量は 75% です。" || players.Volume(1) != 75 {
+		t.Fatalf("query response = %q, volume = %d, error = %v", got, players.Volume(1), err)
 	}
 	var mute discord.SlashCommandInteractionData
 	if err := json.Unmarshal([]byte(`{"options":[{"name":"percent","type":4,"value":0}]}`), &mute); err != nil {
 		t.Fatal(err)
 	}
-	if got := volumeResponse(p, mute); got != "音量を 0% にしました。" || p.Volume() != 0 {
-		t.Fatalf("mute response = %q, volume = %d", got, p.Volume())
+	if got, err := volumeResponse(players, 1, mute); err != nil || got != "音量を 0% にしました。" || players.Volume(1) != 0 {
+		t.Fatalf("mute response = %q, volume = %d, error = %v", got, players.Volume(1), err)
 	}
 }
 

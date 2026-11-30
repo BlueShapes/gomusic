@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -26,13 +27,17 @@ func TestQueueButtonsUpdateTheOriginalMessage(t *testing.T) {
 	const guildID, owner snowflake.ID = 100, 200
 	channel := snowflake.ID(300)
 	log := slog.Default()
+	players, err := player.NewManager(nil, waitingQueueSource{}, log, filepath.Join(t.TempDir(), "volumes.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := &bot.Bot{
 		Client: &disgobot.Client{
 			Caches:       cache.New(cache.WithCaches(cache.FlagVoiceStates)),
 			VoiceManager: voice.NewManager(nil, 400),
 		},
 		Log:     log,
-		Players: player.NewManager(nil, waitingQueueSource{}, log),
+		Players: players,
 	}
 	b.Client.Caches.AddVoiceState(discord.VoiceState{GuildID: guildID, UserID: owner, ChannelID: &channel})
 	p := b.Players.GetOrCreate(guildID)
