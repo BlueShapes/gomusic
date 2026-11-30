@@ -250,6 +250,13 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   <code>max_playlist</code> に正の値を指定した場合は、その件数で打ち切る。
 </p>
 
+<h3>YouTube の音源取得チェック</h3>
+<p>
+  起動直後と通常は5分間隔で、再生と同じ <code>yt-dlp</code> の設定を使って固定の公開動画から音源を少量取得する。
+  1本目が失敗したら別の動画を試す。両方の失敗を1分後の再確認でも検出したら Discord のアイコンを赤（取り込み中）にし、取得が成功したら緑に戻す。
+  再生用の取得を優先し、空きがない場合や再生処理に譲った場合は判定を保留する。
+</p>
+
 <h3>2. キャッシュ生成（<code>audio.Cache.Prepare</code>）</h3>
 <pre><code>yt-dlp -f "bestaudio[ext=webm]/bestaudio/best" \
        --match-filter "!is_live" --no-playlist --playlist-items 1 -o - URL

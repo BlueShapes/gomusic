@@ -54,8 +54,14 @@ func run() error {
 	}
 	slog.Info("musicord is running", "guilds", b.GuildIDs())
 
+	healthDone := make(chan struct{})
+	go func() {
+		defer close(healthDone)
+		b.MonitorYouTube(ctx)
+	}()
 	<-ctx.Done()
 	slog.Info("shutting down")
+	<-healthDone
 
 	closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

@@ -11,19 +11,20 @@ import (
 	"github.com/kazzmir/opus-go/ogg"
 )
 
+const liveSlotWait = 30 * time.Second
+
 // openLive pipes the input through FFmpeg and reads Ogg packets as they arrive.
 // A live source is never written into the recording cache.
 func (c *Cache) openLive(ctx context.Context, track Track) (FrameReader, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	slotWait := time.NewTimer(30 * time.Second)
-	defer slotWait.Stop()
-	select {
-	case c.sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-slotWait.C:
+	waitCtx, cancelWait := context.WithTimeout(ctx, liveSlotWait)
+	defer cancelWait()
+	if err := c.acquirePlaybackSlot(waitCtx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, errors.New("live playback limit reached")
 	}
 
@@ -35,13 +36,13 @@ func (c *Cache) openLive(ctx context.Context, track Track) (FrameReader, error) 
 	output, err := ff.StdoutPipe()
 	if err != nil {
 		cancel()
-		<-c.sem
+		c.releasePlaybackSlot()
 		return nil, err
 	}
 	if err := startPipeline(yt, ff); err != nil {
 		cancel()
 		output.Close()
-		<-c.sem
+		c.releasePlaybackSlot()
 		return nil, err
 	}
 
@@ -56,7 +57,7 @@ func (c *Cache) openLive(ctx context.Context, track Track) (FrameReader, error) 
 		}
 		_ = output.Close()
 		ffWait, ytWait := ff.Wait(), yt.Wait()
-		<-c.sem
+		c.releasePlaybackSlot()
 		if drained && ytWait != nil {
 			return fmt.Errorf("live yt-dlp: %w: %s", ytWait, tail(ytErr.String()))
 		}

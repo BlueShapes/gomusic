@@ -29,9 +29,16 @@ type Cache struct {
 	yt       *YtDlp
 	log      *slog.Logger
 
-	sem      chan struct{}
-	mu       sync.Mutex
-	inflight map[string]*prepareJob
+	sem         chan struct{}
+	mu          sync.Mutex
+	inflight    map[string]*prepareJob
+	probe       *sourceProbe
+	slotWaiters int
+}
+
+type sourceProbe struct {
+	cancel    context.CancelFunc
+	preempted bool
 }
 
 type prepareJob struct {
@@ -181,12 +188,10 @@ func (c *Cache) prepare(ctx context.Context, t Track, path string) (string, erro
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
-	select {
-	case c.sem <- struct{}{}:
-		defer func() { <-c.sem }()
-	case <-ctx.Done():
-		return "", ctx.Err()
+	if err := c.acquirePlaybackSlot(ctx); err != nil {
+		return "", err
 	}
+	defer c.releasePlaybackSlot()
 
 	c.log.Info("downloading track", "id", t.ID, "title", t.Title, "duration", t.Duration.Round(time.Second))
 
@@ -216,6 +221,47 @@ func (c *Cache) prepare(ctx context.Context, t Track, path string) (string, erro
 		return "", fmt.Errorf("re-encoded file is not playable: %w", err)
 	}
 	return c.commit(part, path, "re-encoded", start)
+}
+
+// acquirePlaybackSlot gives playback priority over the background source
+// probe. A queued probe cannot reclaim a released slot ahead of waiting audio.
+func (c *Cache) acquirePlaybackSlot(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	if c.slotWaiters == 0 {
+		select {
+		case c.sem <- struct{}{}:
+			c.mu.Unlock()
+			return nil
+		default:
+		}
+	}
+	c.slotWaiters++
+	if c.probe != nil {
+		c.probe.preempted = true
+		c.probe.cancel()
+	}
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		c.slotWaiters--
+		c.mu.Unlock()
+	}()
+	select {
+	case c.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (c *Cache) releasePlaybackSlot() {
+	c.mu.Lock()
+	<-c.sem
+	c.mu.Unlock()
 }
 
 func (c *Cache) commit(part, path, mode string, start time.Time) (string, error) {
@@ -261,17 +307,22 @@ func (c *Cache) transcode(ctx context.Context, url, out string, reencode bool) e
 	return nil
 }
 
-func (c *Cache) pipeline(ctx context.Context, url, out string, reencode, live bool) (*exec.Cmd, *exec.Cmd) {
-	ytArgs := []string{
+func (c *Cache) ytDownloadArgs(live bool) []string {
+	args := []string{
 		"-f", "bestaudio[ext=webm]/bestaudio/best",
 		"--no-playlist", "--playlist-items", "1", "--no-progress", "-o", "-",
 	}
 	if live {
-		ytArgs = append(ytArgs, "--socket-timeout", "10")
+		args = append(args, "--socket-timeout", "10")
 	} else {
-		ytArgs = append(ytArgs, "--match-filter", "!is_live")
+		args = append(args, "--match-filter", "!is_live")
 	}
-	yt := exec.CommandContext(ctx, c.yt.Bin, c.yt.args(append(ytArgs, "--", url)...)...)
+	return args
+}
+
+func (c *Cache) pipeline(ctx context.Context, url, out string, reencode, live bool) (*exec.Cmd, *exec.Cmd) {
+	ytArgs := append(c.ytDownloadArgs(live), "--", url)
+	yt := exec.CommandContext(ctx, c.yt.Bin, c.yt.args(ytArgs...)...)
 	isolateDownloader(yt)
 
 	ffArgs := []string{"-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0", "-vn", "-map", "0:a:0"}
