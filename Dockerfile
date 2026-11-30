@@ -24,7 +24,7 @@ FROM node:24-bookworm-slim
 
 ARG TARGETARCH
 # Pin this: bump it deliberately, and roll back by changing one line.
-ARG YTDLP_VERSION=2026.08.19
+ARG YTDLP_VERSION=2026.11.23
 
 RUN set -eux; \
     case "${TARGETARCH:-amd64}" in \

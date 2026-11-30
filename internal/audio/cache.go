@@ -2,6 +2,7 @@ package audio
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -9,13 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Cache turns tracks into playable ogg files, one per video id.
+// Cache turns recorded tracks into playable Ogg files and opens live streams.
 //
 // The normal path copies the source bitstream into ogg ("-c:a copy"): YouTube's
 // bestaudio is already 48kHz stereo opus in 20ms frames, so no audio processing
@@ -33,9 +35,11 @@ type Cache struct {
 }
 
 type prepareJob struct {
-	done chan struct{}
-	path string
-	err  error
+	done    chan struct{}
+	cancel  context.CancelFunc
+	waiters int
+	path    string
+	err     error
 }
 
 func NewCache(dir, ffmpeg string, maxMB, concurrency int, yt *YtDlp, log *slog.Logger) (*Cache, error) {
@@ -71,34 +75,90 @@ func NewCache(dir, ffmpeg string, maxMB, concurrency int, yt *YtDlp, log *slog.L
 	}, nil
 }
 
-// Path is where the playable ogg for a track id lives.
-func (c *Cache) Path(id string) string { return filepath.Join(c.dir, id+".ogg") }
+var youtubeID = regexp.MustCompile(`^[A-Za-z0-9_-]{11}$`)
+
+func (c *Cache) path(t Track) string {
+	source := strings.ToLower(t.Source)
+	// Reuse the existing YouTube cache. Other sources can share the same IDs.
+	if (source == "" || source == "youtube") && youtubeID.MatchString(t.ID) {
+		return filepath.Join(c.dir, t.ID+".ogg")
+	}
+	key := sha256.Sum256([]byte(source + "\x00" + t.ID))
+	return filepath.Join(c.dir, fmt.Sprintf("%x.ogg", key))
+}
 
 // Prepared reports whether the track is already cached.
-func (c *Cache) Prepared(id string) bool {
-	_, err := os.Stat(c.Path(id))
+func (c *Cache) Prepared(t Track) bool {
+	if t.Live || t.ID == "" {
+		return false
+	}
+	_, err := os.Stat(c.path(t))
 	return err == nil
+}
+
+// OpenTrack opens an on-demand stream or a prepared recording.
+func (c *Cache) OpenTrack(ctx context.Context, t Track) (FrameReader, error) {
+	if t.Live {
+		return c.openLive(ctx, t)
+	}
+	path, err := c.Prepare(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	return Open(path)
 }
 
 // Prepare returns the path of a Discord-ready ogg for t, downloading and
 // remuxing it if needed. Concurrent callers for the same track share one job.
 func (c *Cache) Prepare(ctx context.Context, t Track) (string, error) {
+	if t.Live {
+		return "", errors.New("live streams are not cached")
+	}
 	if t.ID == "" {
 		return "", errors.New("track has no id")
 	}
-	path := c.Path(t.ID)
-	if info, err := os.Stat(path); err == nil {
-		// touch so eviction stays LRU-ish
-		now := time.Now()
-		_ = os.Chtimes(path, now, now)
-		c.log.Info("cache hit", "id", t.ID, "file", filepath.Base(path), "size_mb", fmt.Sprintf("%.1f", float64(info.Size())/(1<<20)))
-		return path, nil
-	}
-
-	c.mu.Lock()
-	if job, ok := c.inflight[t.ID]; ok {
+	path := c.path(t)
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		c.mu.Lock()
+		if info, err := os.Stat(path); err == nil {
+			// Touch so eviction stays LRU-ish.
+			now := time.Now()
+			_ = os.Chtimes(path, now, now)
+			c.mu.Unlock()
+			c.log.Info("cache hit", "id", t.ID, "file", filepath.Base(path), "size_mb", fmt.Sprintf("%.1f", float64(info.Size())/(1<<20)))
+			return path, nil
+		}
+		job := c.inflight[path]
+		if job != nil && job.waiters == 0 {
+			// Let a canceled job clean up its .part file before retrying.
+			c.mu.Unlock()
+			select {
+			case <-job.done:
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		if job == nil {
+			jobCtx, cancel := context.WithCancel(context.Background())
+			job = &prepareJob{done: make(chan struct{}), cancel: cancel}
+			c.inflight[path] = job
+			go c.runPrepare(jobCtx, job, t, path)
+		}
+		job.waiters++
 		c.mu.Unlock()
-		c.log.Debug("waiting for in-flight download", "id", t.ID)
+
+		defer func() {
+			c.mu.Lock()
+			job.waiters--
+			if job.waiters == 0 {
+				job.cancel()
+			}
+			c.mu.Unlock()
+		}()
 		select {
 		case <-job.done:
 			return job.path, job.err
@@ -106,20 +166,18 @@ func (c *Cache) Prepare(ctx context.Context, t Track) (string, error) {
 			return "", ctx.Err()
 		}
 	}
-	job := &prepareJob{done: make(chan struct{})}
-	c.inflight[t.ID] = job
-	c.mu.Unlock()
-
-	job.path, job.err = c.prepare(ctx, t)
-
-	c.mu.Lock()
-	delete(c.inflight, t.ID)
-	c.mu.Unlock()
-	close(job.done)
-	return job.path, job.err
 }
 
-func (c *Cache) prepare(ctx context.Context, t Track) (string, error) {
+func (c *Cache) runPrepare(ctx context.Context, job *prepareJob, t Track, path string) {
+	defer job.cancel()
+	job.path, job.err = c.prepare(ctx, t, path)
+	c.mu.Lock()
+	delete(c.inflight, path)
+	close(job.done)
+	c.mu.Unlock()
+}
+
+func (c *Cache) prepare(ctx context.Context, t Track, path string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 
@@ -132,12 +190,14 @@ func (c *Cache) prepare(ctx context.Context, t Track) (string, error) {
 
 	c.log.Info("downloading track", "id", t.ID, "title", t.Title, "duration", t.Duration.Round(time.Second))
 
-	path := c.Path(t.ID)
 	part := path + ".part"
 	defer os.Remove(part)
 
 	start := time.Now()
 	err := c.transcode(ctx, t.URL, part, false)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	switch {
 	case err == nil:
 		if err := verifyDiscordReady(part); err == nil {
@@ -170,53 +230,80 @@ func (c *Cache) commit(part, path, mode string, start time.Time) (string, error)
 // transcode runs "yt-dlp | ffmpeg" into out. reencode=false only remuxes the
 // source bitstream into ogg.
 func (c *Cache) transcode(ctx context.Context, url, out string, reencode bool) error {
-	yt := exec.CommandContext(ctx, c.yt.Bin, c.yt.args(
-		"-f", "bestaudio[ext=webm]/bestaudio/best",
-		// live streams never end, so the cache file would never be complete
-		"--match-filter", "!is_live",
-		"--no-playlist",
-		// exactly one item: a playlist URL slipped into a Track must not be
-		// concatenated into one bogus file
-		"--playlist-items", "1",
-		"-o", "-",
-		url,
-	)...)
-	var ytErr strings.Builder
-	yt.Stderr = &ytErr
+	pipelineCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	yt, ff := c.pipeline(pipelineCtx, url, out, reencode, false)
+	var ytErr, ffErr diagnosticTail
+	yt.Stderr, ff.Stderr = &ytErr, &ffErr
 
-	ffArgs := []string{"-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0", "-vn", "-map", "0:a"}
+	if err := startPipeline(yt, ff); err != nil {
+		return err
+	}
+	ffWait := ff.Wait()
+	if ffWait != nil {
+		// FFmpeg can stop on invalid input while the downloader is still
+		// blocked on its own network input.
+		cancel()
+	}
+	ytWait := yt.Wait()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errors.New("yt-dlp timed out")
+	}
+	if ffWait != nil && tail(ffErr.String()) != "" {
+		return fmt.Errorf("ffmpeg: %w: %s", ffWait, tail(ffErr.String()))
+	}
+	if ytWait != nil {
+		return fmt.Errorf("yt-dlp: %w: %s", ytWait, tail(ytErr.String()))
+	}
+	if ffWait != nil {
+		return fmt.Errorf("ffmpeg: %w: %s", ffWait, tail(ffErr.String()))
+	}
+	return nil
+}
+
+func (c *Cache) pipeline(ctx context.Context, url, out string, reencode, live bool) (*exec.Cmd, *exec.Cmd) {
+	ytArgs := []string{
+		"-f", "bestaudio[ext=webm]/bestaudio/best",
+		"--no-playlist", "--playlist-items", "1", "--no-progress", "-o", "-",
+	}
+	if live {
+		ytArgs = append(ytArgs, "--socket-timeout", "10")
+	} else {
+		ytArgs = append(ytArgs, "--match-filter", "!is_live")
+	}
+	yt := exec.CommandContext(ctx, c.yt.Bin, c.yt.args(append(ytArgs, "--", url)...)...)
+	isolateDownloader(yt)
+
+	ffArgs := []string{"-hide_banner", "-loglevel", "error", "-y", "-i", "pipe:0", "-vn", "-map", "0:a:0"}
 	if reencode {
 		ffArgs = append(ffArgs, "-c:a", "libopus", "-b:a", "96k", "-ar", "48000", "-ac", "2", "-frame_duration", "20", "-application", "audio")
 	} else {
 		ffArgs = append(ffArgs, "-c:a", "copy")
 	}
+	if live {
+		ffArgs = append(ffArgs, "-page_duration", "200000", "-flush_packets", "1")
+	}
 	ff := exec.CommandContext(ctx, c.ffmpeg, append(ffArgs, "-f", "ogg", out)...)
-	var ffErr strings.Builder
-	ff.Stderr = &ffErr
+	yt.WaitDelay, ff.WaitDelay = 2*time.Second, 2*time.Second
+	return yt, ff
+}
 
-	stdout, err := yt.StdoutPipe()
+func startPipeline(yt, ff *exec.Cmd) error {
+	in, out, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	ff.Stdin = stdout
+	defer in.Close()
+	defer out.Close()
+	yt.Stdout, ff.Stdin = out, in
 
 	if err := yt.Start(); err != nil {
 		return fmt.Errorf("start yt-dlp: %w", err)
 	}
 	if err := ff.Start(); err != nil {
+		_ = yt.Cancel()
+		_ = yt.Wait()
 		return fmt.Errorf("start ffmpeg: %w", err)
-	}
-
-	ffWait := ff.Wait()
-	ytWait := yt.Wait()
-	if ytWait != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return fmt.Errorf("yt-dlp timed out")
-		}
-		return fmt.Errorf("yt-dlp: %w: %s", ytWait, tail(ytErr.String()))
-	}
-	if ffWait != nil {
-		return fmt.Errorf("ffmpeg: %w: %s", ffWait, tail(ffErr.String()))
 	}
 	return nil
 }
@@ -272,6 +359,29 @@ func tail(s string) string {
 	lines := strings.Split(strings.TrimSpace(s), "\n")
 	return lines[len(lines)-1]
 }
+
+// diagnosticTail limits stderr retained for a downloader or encoder that may
+// run for hours. It is read after the associated command has exited.
+type diagnosticTail struct {
+	data []byte
+}
+
+func (d *diagnosticTail) Write(p []byte) (int, error) {
+	const limit = 4096
+	size := len(p)
+	if size >= limit {
+		d.data = append(d.data[:0], p[size-limit:]...)
+		return size, nil
+	}
+	if drop := len(d.data) + size - limit; drop > 0 {
+		copy(d.data, d.data[drop:])
+		d.data = d.data[:len(d.data)-drop]
+	}
+	d.data = append(d.data, p...)
+	return size, nil
+}
+
+func (d *diagnosticTail) String() string { return string(d.data) }
 
 // Discard drains r to keep a pipe alive; used by tooling.
 func Discard(r io.Reader) { _, _ = io.Copy(io.Discard, r) }

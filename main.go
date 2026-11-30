@@ -10,8 +10,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/disgoorg/disgo/handler"
-
 	"github.com/blueshapes/gomusic/internal/bot"
 	"github.com/blueshapes/gomusic/internal/command"
 	"github.com/blueshapes/gomusic/internal/config"
@@ -40,14 +38,17 @@ func run() error {
 		return err
 	}
 
-	b.Client.AddEventListeners(command.Register(b), b)
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if err := handler.SyncCommands(b.Client, command.Definitions(), b.GuildIDs()); err != nil {
+	syncCtx, cancelSync := context.WithTimeout(ctx, time.Minute)
+	commandIDs, err := command.Sync(syncCtx, b)
+	cancelSync()
+	if err != nil {
 		return fmt.Errorf("sync commands: %w", err)
 	}
+	b.Client.AddEventListeners(command.Register(b, commandIDs), b)
+
 	if err := b.Open(ctx); err != nil {
 		return fmt.Errorf("open gateway: %w", err)
 	}

@@ -3,12 +3,12 @@ package audio
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os/exec"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -19,9 +19,13 @@ type Track struct {
 	Duration time.Duration
 	Uploader string
 	URL      string
+	Source   string
+	Live     bool
 }
 
 var urlRe = regexp.MustCompile(`^https?://.+`)
+
+var ErrNoTracks = errors.New("no playable tracks found")
 
 // IsURL reports whether the query is a URL (anything else is a search).
 func IsURL(query string) bool { return urlRe.MatchString(query) }
@@ -62,15 +66,19 @@ func (y *YtDlp) Resolve(ctx context.Context, url string) ([]Track, error) {
 }
 
 type info struct {
-	Type       string  `json:"_type"`
-	ID         string  `json:"id"`
-	Title      string  `json:"title"`
-	Duration   float64 `json:"duration"`
-	Uploader   string  `json:"uploader"`
-	Channel    string  `json:"channel"`
-	URL        string  `json:"url"`
-	WebpageURL string  `json:"webpage_url"`
-	Entries    []info  `json:"entries"`
+	Type         string  `json:"_type"`
+	ID           string  `json:"id"`
+	Title        string  `json:"title"`
+	Duration     float64 `json:"duration"`
+	Uploader     string  `json:"uploader"`
+	Channel      string  `json:"channel"`
+	URL          string  `json:"url"`
+	WebpageURL   string  `json:"webpage_url"`
+	ExtractorKey string  `json:"extractor_key"`
+	IEKey        string  `json:"ie_key"`
+	LiveStatus   string  `json:"live_status"`
+	IsLive       bool    `json:"is_live"`
+	Entries      []info  `json:"entries"`
 }
 
 func (i info) track() Track {
@@ -82,12 +90,18 @@ func (i info) track() Track {
 	if url == "" {
 		url = i.URL
 	}
+	source := i.ExtractorKey
+	if source == "" {
+		source = i.IEKey
+	}
 	return Track{
 		ID:       i.ID,
 		Title:    i.Title,
 		Duration: time.Duration(i.Duration * float64(time.Second)),
 		Uploader: uploader,
 		URL:      url,
+		Source:   source,
+		Live:     i.IsLive || i.LiveStatus == "is_live",
 	}
 }
 
@@ -95,12 +109,13 @@ func (y *YtDlp) resolve(ctx context.Context, target string) ([]Track, error) {
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, y.Bin, y.args("-J", "--no-playlist", "--flat-playlist", "--no-warnings", target)...)
-	var stderr strings.Builder
+	cmd := exec.CommandContext(ctx, y.Bin, y.args("-J", "--flat-playlist", "--no-warnings", "--", target)...)
+	isolateDownloader(cmd)
+	var stderr diagnosticTail
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, fmt.Errorf("yt-dlp %q: %w: %s", target, err, lastLine(stderr.String()))
+		return nil, fmt.Errorf("yt-dlp %q: %w: %s", target, err, tail(stderr.String()))
 	}
 
 	var i info
@@ -114,7 +129,7 @@ func (y *YtDlp) resolve(ctx context.Context, target string) ([]Track, error) {
 			t := e.track()
 			// unavailable/private entries arrive as null: they have no id and
 			// would poison the queue (Prepare rejects id-less tracks)
-			if t.ID == "" {
+			if t.ID == "" || t.URL == "" {
 				skipped++
 				continue
 			}
@@ -124,14 +139,13 @@ func (y *YtDlp) resolve(ctx context.Context, target string) ([]Track, error) {
 			y.Log.Debug("skipped unavailable playlist entries", "target", target, "count", skipped)
 		}
 		if len(tracks) == 0 {
-			return nil, fmt.Errorf("no tracks in %q", target)
+			return nil, ErrNoTracks
 		}
 		return tracks, nil
 	}
-	return []Track{i.track()}, nil
-}
-
-func lastLine(s string) string {
-	lines := strings.Split(strings.TrimSpace(s), "\n")
-	return lines[len(lines)-1]
+	t := i.track()
+	if t.ID == "" || t.URL == "" {
+		return nil, ErrNoTracks
+	}
+	return []Track{t}, nil
 }

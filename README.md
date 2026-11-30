@@ -20,6 +20,7 @@ go build -o musicord .
 - **音量変更も ffmpeg 不要** — 100% は完全パススルー、それ以外は pion でデコード → ゲイン →
   kazzmir でエンコード（プロセス再起動なしで、次の 20ms フレームから反映）
 - **DAVE（E2EE）対応** — 2026 年以降の Discord の必須要件。純 Go の [dave-go](https://github.com/thomas-vilte/dave-go) を使用（cgo 不要）
+- **ライブ再生** — yt-dlp がライブと判定した音源を、キャッシュせず FFmpeg から直接再生
 - **シークは読み飛ばし** — 実測 30 秒位置へ 2ms
 - **マルチアーキイメージ** — `linux/amd64` / `linux/arm64`（node を yt-dlp の JS ランタイムとして同梱）
 
@@ -59,28 +60,32 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数
 無いキーは既定値で補完されます。**環境変数が config.toml より優先**されます:
 `DISCORD_TOKEN` / `DISCORD_GUILD_IDS`（カンマ区切り）/ `CACHE_DIR` / `MAX_CACHE_MB` / `CONCURRENCY` / `FFMPEG` / `YTDLP_BIN`
 
+Musicord の設定を移すときは、`[discord]` の `token` と `guildId` をそのまま使えます。
+`guild_ids` が併記されていれば、そちらを優先します。`[lavalink]` の設定は読み飛ばします。
+
 ## コマンド
 
 | コマンド | 説明 |
 | --- | --- |
-| `/play <query>` (`/p`) | URL なら動画/プレイリストをキューへ。文字列なら検索結果5件から選択 |
+| `/play <query> [select]` (`/p`) | URL は曲・プレイリスト・配信をキューへ。文字検索は先頭の曲を追加し、`select:true` で最大5件から選択 |
 | `/pause` | 一時停止／再開 |
 | `/skip` | 現在の曲をスキップ |
 | `/seek <位置>` | `90` / `1:30` / `1:02:03`（絶対指定のみ）|
 | `/volume <0-200>` | ギルド単位の音量。100% は無変換 |
-| `/nowplaying` (`/np`) | 曲名・進捗バー・投稿者・次の曲 |
+| `/nowplaying` (`/np`) | 曲名・再生位置・投稿者・次の曲。ライブ配信は経過時間を表示 |
 | `/queue [page]` (`/q`) | キューを 10 件/ページで表示 |
 | `/shuffle` `/clear` `/loop <off\|queue>` | キューの操作 |
 | `/join` `/leave` (`/dc` `/stop` ほか) | VC への接続・切断 |
-| `/help` `/ping` | ヘルプ・疎通確認 |
+| `/help` `/ping` | クリックできるコマンド一覧・疎通確認 |
 
-再生系は「実行者と同じ VC にいること」を検証します。`/play` は未接続でも自動で参加します。
-VC から人間が全員退出すると自動で切断します。
+再生操作と切断は、実行者が Bot と同じ VC にいるときに使えます。`/play` は Bot が未接続でも自動で参加します。
+最後の利用者が退出または別の VC に移動すると自動で切断します。次曲がなくても `/skip` は現在の音声を止めます。
 
 ## Docker
 
 ```bash
 mkdir -p data
+docker compose build
 docker compose run --rm gomusic   # 初回: data/config.toml を生成して終了
 $EDITOR data/config.toml          # token と guild_ids を書く
 docker compose up -d
@@ -89,18 +94,19 @@ docker compose up -d
 状態は `./data` に集約されます（`data/config.toml` と `data/cache/`）。
 Linux で uid が 1000 でない場合は `sudo chown -R 1000:1000 data` が必要です。
 
-イメージだけを使う場合:
+手元でビルドしたイメージを使う場合は、タグを指定して起動します。
 
 ```bash
+docker build -t gomusic:local .
 docker run -d --name gomusic \
   -v "$PWD/data:/app" --init --restart unless-stopped \
-  --memory 1536m ghcr.io/blueshapes/gomusic:latest
+  --memory 1536m gomusic:local
 ```
 
 ## 開発
 
 ```bash
-go test ./...                              # config / audio / util
+go test ./...
 go run ./cmd/audioprobe -search "lofi"     # Discord を使わず音声層を検証
 go run ./cmd/audioprobe -prepare "<url>"   # キャッシュ生成（DL込み）
 go run ./cmd/audioprobe -play cache/<id>.ogg -seek 1m30s
@@ -109,15 +115,14 @@ go run ./cmd/audioprobe -play cache/<id>.ogg -seek 1m30s
 詳しい仕様（内部動作・ログ・実測値・制限）は **[docs/index.html](docs/index.html)** にまとめてあります。
 依存の帰属は [THIRD-PARTY.md](THIRD-PARTY.md)、ライセンスは [LICENSE](LICENSE)（Apache-2.0）。
 
-リリースは [release-please](https://github.com/googleapis/release-please) で管理しています
-（リリース PR をマージすると `v*` タグが打たれ、イメージが配布されます）。
+ソースのリリースは [release-please](https://github.com/googleapis/release-please) で管理しています。
+配布済みのイメージは [GHCR](https://github.com/orgs/BlueShapes/packages/container/package/gomusic) でタグを確認してください。
 
 ## 既知の制限
 
-- 曲は**キャッシュが完成してから**再生開始する（1 時間の曲なら数十秒待つ）。ストリーミング開始は未対応
-- プリフェッチは `/play` 呼び出し単位で先頭 3 曲（キュー先頭からの N 曲ではない）
-- ライブ配信は拒否（キャッシュが確定しないため）
-- 音量・キューはメモリ保持（再起動でリセット）
+- 録音済みの曲は、キャッシュ生成が完了してから再生を開始します。長尺の曲では待ち時間が長くなります。
+- ライブ配信はシークと繰り返し再生に対応していません。配信の検出と取得は yt-dlp の対応状況に依存します。
+- 音量とキューはメモリ上に保持し、切断や再起動でリセットします。
 
 ## ライセンス
 

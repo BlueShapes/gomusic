@@ -1,11 +1,7 @@
 ---
 services:
   gomusic:
-    build:
-      context: .
-      args:
-        # bump deliberately; roll back by changing this one line
-        YTDLP_VERSION: "2026.08.19"
+    build: .
     image: gomusic:latest
     restart: unless-stopped
     # SIGTERM handling relies on hitting PID 1; tini (init) reaps orphaned

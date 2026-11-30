@@ -113,3 +113,36 @@ func TestLoadRejectsDirectory(t *testing.T) {
 		t.Fatal("want an error when the config path is a directory")
 	}
 }
+
+func TestLoadLegacyGuildIDs(t *testing.T) {
+	t.Setenv("DISCORD_TOKEN", "")
+	t.Setenv("DISCORD_GUILD_IDS", "")
+	path := filepath.Join(t.TempDir(), "config.toml")
+	const legacy = `[discord]
+token = "test-token"
+guildId = [123, 456]
+[lavalink]
+host = "ws://unused.example:2333"
+`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Discord.GuildIDs) != 2 || cfg.Discord.GuildIDs[0] != 123 || cfg.Discord.GuildIDs[1] != 456 {
+		t.Fatalf("legacy guild IDs = %v", cfg.Discord.GuildIDs)
+	}
+
+	if err := os.WriteFile(path, []byte("[discord]\ntoken = \"test-token\"\nguildId = [123]\nguild_ids = [789]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Discord.GuildIDs) != 1 || cfg.Discord.GuildIDs[0] != 789 {
+		t.Fatalf("explicit guild_ids = %v", cfg.Discord.GuildIDs)
+	}
+}

@@ -2,6 +2,7 @@ package command
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/handler"
 	"github.com/disgoorg/disgo/handler/middleware"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 
 	"github.com/blueshapes/gomusic/internal/audio"
@@ -39,6 +41,7 @@ func registry() []cmd {
 			aliases:     []string{"p"},
 			options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{Name: "query", Description: "URL または検索語", Required: true},
+				discord.ApplicationCommandOptionBool{Name: "select", Description: "検索結果から再生する曲を選びます"},
 			},
 			handler: handlePlay,
 		},
@@ -123,7 +126,6 @@ func registry() []cmd {
 		{
 			name:        "help",
 			description: "ヘルプを表示します",
-			handler:     handleHelp,
 		},
 		{
 			name:        "ping",
@@ -154,8 +156,30 @@ func Definitions() []discord.ApplicationCommandCreate {
 
 func (c cmd) allNames() []string { return append([]string{c.name}, c.aliases...) }
 
+// Sync applies the guild command definitions and returns their IDs by guild
+// and command name. Guild command IDs are needed for clickable command mentions.
+func Sync(ctx context.Context, b *bot.Bot) (map[snowflake.ID]map[string]snowflake.ID, error) {
+	commandIDs := make(map[snowflake.ID]map[string]snowflake.ID)
+	definitions := Definitions()
+	for _, guildID := range b.GuildIDs() {
+		commands, err := b.Client.Rest.SetGuildCommands(b.Client.ApplicationID, guildID, definitions, rest.WithCtx(ctx))
+		if err != nil {
+			return nil, fmt.Errorf("sync commands for guild %s: %w", guildID, err)
+		}
+
+		idsByName := make(map[string]snowflake.ID, len(commands))
+		for _, applicationCommand := range commands {
+			if slashCommand, ok := applicationCommand.(discord.SlashCommand); ok {
+				idsByName[slashCommand.Name()] = slashCommand.ID()
+			}
+		}
+		commandIDs[guildID] = idsByName
+	}
+	return commandIDs, nil
+}
+
 // Register wires the routes and returns the listener to hand to the bot.
-func Register(b *bot.Bot) *handler.Mux {
+func Register(b *bot.Bot, commandIDs map[snowflake.ID]map[string]snowflake.ID) *handler.Mux {
 	r := handler.New()
 	// disgo dispatches gateway events synchronously: without this, a handler
 	// that waits on the voice connection (conn.Open waits for VOICE_STATE_UPDATE
@@ -163,7 +187,12 @@ func Register(b *bot.Bot) *handler.Mux {
 	r.Use(middleware.Go)
 
 	for _, c := range registry() {
-		h := c.handler(b)
+		var h handler.SlashCommandHandler
+		if c.name == "help" {
+			h = handleHelp(commandIDs)
+		} else {
+			h = c.handler(b)
+		}
 		for _, name := range c.allNames() {
 			r.SlashCommand("/"+name, h)
 		}
@@ -178,21 +207,25 @@ func handlePlay(b *bot.Bot) handler.SlashCommandHandler {
 		if guildID == nil {
 			return reply(e, "DMでは使えません。")
 		}
-		// resolving + the first download take seconds, so ack immediately
-		if err := e.DeferCreateMessage(true); err != nil {
+		channelID, ok := userVoiceChannel(b, e, *guildID)
+		if !ok {
+			return reply(e, "先にVCに接続してください。")
+		}
+		if cur := reservedChannel(b, *guildID); cur != 0 && cur != channelID {
+			return reply(e, "ボットの接続しているVCに接続していないようです。")
+		}
+
+		query := strings.TrimSpace(data.String("query"))
+		if query == "" {
+			return reply(e, "URL または検索語を入力してください。")
+		}
+		isURL := audio.IsURL(query)
+		choose := !isURL && data.Bool("select")
+		// Acknowledge before the lookup. Only the selection menu is private.
+		if err := e.DeferCreateMessage(choose); err != nil {
 			return err
 		}
 
-		channelID, ok := userVoiceChannel(b, e, *guildID)
-		if !ok {
-			return followup(e, "先にVCに接続してください。")
-		}
-		p := b.Players.GetOrCreate(*guildID)
-		if cur := currentChannel(b, *guildID); cur != 0 && cur != channelID {
-			return followup(e, "ボットの接続しているVCに接続していないようです。")
-		}
-
-		query := data.String("query")
 		ctx, cancel := context.WithTimeout(e.Ctx, 60*time.Second)
 		defer cancel()
 
@@ -200,25 +233,37 @@ func handlePlay(b *bot.Bot) handler.SlashCommandHandler {
 			tracks []audio.Track
 			err    error
 		)
-		if audio.IsURL(query) {
+		if isURL {
 			tracks, err = b.YtDlp.Resolve(ctx, query)
 		} else {
-			// text queries show the hits instead of guessing the first one
-			tracks, err = b.YtDlp.Search(ctx, query, searchResults)
-			if err == nil {
-				return sendSearchMenu(e, channelID, tracks)
+			limit := 1
+			if choose {
+				limit = searchResults
 			}
+			tracks, err = b.YtDlp.Search(ctx, query, limit)
+		}
+		if errors.Is(err, audio.ErrNoTracks) || err == nil && len(tracks) == 0 {
+			return deferredReply(e, "曲が見つかりませんでした。")
 		}
 		if err != nil {
 			b.Log.Error("resolve failed", "query", query, "err", err)
-			return followup(e, "曲の取得に失敗しました。理由: "+err.Error())
+			return deferredReply(e, "曲の取得に失敗しました。")
 		}
 
-		p.Enqueue(channelID, tracks...)
-		if len(tracks) == 1 {
-			return followup(e, fmt.Sprintf("`%s` をキューに追加しました。", tracks[0].Title))
+		if err := validatePlayChannel(b, *guildID, e.User().ID, channelID); err != nil {
+			return deferredReply(e, err.Error())
 		}
-		return followup(e, fmt.Sprintf("%d曲をキューに追加しました。", len(tracks)))
+		if choose {
+			return sendSearchMenu(e, channelID, e.User().ID, tracks)
+		}
+		p := b.Players.GetOrCreate(*guildID)
+		if !p.Enqueue(channelID, tracks...) {
+			return deferredReply(e, "ボットの接続しているVCに接続していないようです。")
+		}
+		if len(tracks) == 1 {
+			return deferredReply(e, fmt.Sprintf("`%s` をキューに追加しました。", tracks[0].Title))
+		}
+		return deferredReply(e, fmt.Sprintf("%d曲をキューに追加しました。", len(tracks)))
 	}
 }
 
@@ -226,7 +271,7 @@ func handlePause(b *bot.Bot) handler.SlashCommandHandler {
 	return func(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		if _, ok := p.Current(); !ok {
 			return reply(e, "何も再生していません。")
@@ -242,12 +287,14 @@ func handleSkip(b *bot.Bot) handler.SlashCommandHandler {
 	return func(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		if _, ok := p.Current(); !ok {
 			return reply(e, "何も再生していません。")
 		}
-		p.Skip()
+		if !p.Skip() {
+			return reply(e, "何も再生していません。")
+		}
 		return e.CreateMessage(discord.MessageCreate{Content: "スキップしました。"})
 	}
 }
@@ -256,7 +303,7 @@ func handleNowPlaying(b *bot.Bot) handler.SlashCommandHandler {
 	return func(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		track, ok := p.Current()
 		if !ok {
@@ -270,15 +317,21 @@ func handleNowPlaying(b *bot.Bot) handler.SlashCommandHandler {
 		embed := discord.Embed{
 			Title:       "再生中の曲",
 			Description: "```" + track.Title + "```",
-			Fields: []discord.EmbedField{
-				{
-					Name: "再生時間",
-					Value: fmt.Sprintf("%s\n%s / %s",
-						util.ProgressBar(pos, track.Duration, 20),
-						util.HMS(pos), util.HMS(track.Duration)),
-				},
-				{Name: "アップロード者", Value: track.Uploader},
-			},
+			Fields:      []discord.EmbedField{{Name: "アップロード者", Value: track.Uploader}},
+		}
+		if track.Live {
+			embed.Title += " 🔴 ライブ配信"
+			embed.Fields = append(embed.Fields, discord.EmbedField{
+				Name:  "経過時間",
+				Value: util.HMS(pos),
+			})
+		} else {
+			embed.Fields = append(embed.Fields, discord.EmbedField{
+				Name: "再生時間",
+				Value: fmt.Sprintf("%s\n%s / %s",
+					util.ProgressBar(pos, track.Duration, 20),
+					util.HMS(pos), util.HMS(track.Duration)),
+			})
 		}
 		if next, ok := p.Next(); ok {
 			embed.Fields = append(embed.Fields, discord.EmbedField{Name: "次の曲", Value: next.Title})
@@ -291,7 +344,7 @@ func handleQueue(b *bot.Bot) handler.SlashCommandHandler {
 	return func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		items := p.Queue()
 		if len(items) == 0 {
@@ -325,7 +378,7 @@ func handleShuffle(b *bot.Bot) handler.SlashCommandHandler {
 	return func(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		p.Shuffle()
 		return e.CreateMessage(discord.MessageCreate{Content: "キューをシャッフルしました。"})
@@ -336,7 +389,7 @@ func handleClear(b *bot.Bot) handler.SlashCommandHandler {
 	return func(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		p.Clear()
 		return e.CreateMessage(discord.MessageCreate{Content: "キューを空にしました。"})
@@ -347,7 +400,7 @@ func handleLoop(b *bot.Bot) handler.SlashCommandHandler {
 	return func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		switch data.String("type") {
 		case "off":
@@ -366,11 +419,14 @@ func handleSeek(b *bot.Bot) handler.SlashCommandHandler {
 	return func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		track, ok := p.Current()
 		if !ok {
 			return reply(e, "何も再生していません。")
+		}
+		if track.Live {
+			return reply(e, "ライブ配信ではシークできません。")
 		}
 
 		pos, err := util.ParsePosition(data.String("position"))
@@ -392,7 +448,7 @@ func handleVolume(b *bot.Bot) handler.SlashCommandHandler {
 	return func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		p, err := activePlayer(b, e)
 		if err != nil {
-			return err
+			return activePlayerError(err)
 		}
 		p.SetVolume(data.Int("percent"))
 		return e.CreateMessage(discord.MessageCreate{Content: fmt.Sprintf("音量を %d%% にしました。", p.Volume())})
@@ -413,16 +469,19 @@ func handleJoin(b *bot.Bot) handler.SlashCommandHandler {
 
 		channelID, ok := userVoiceChannel(b, e, *guildID)
 		if !ok {
-			return followup(e, "先にVCに接続してください。")
+			return deferredReply(e, "先にVCに接続してください。")
+		}
+		if reserved := reservedChannel(b, *guildID); reserved != 0 && reserved != channelID {
+			return deferredReply(e, "ボットの接続しているVCに接続していないようです。")
 		}
 
 		ctx, cancel := context.WithTimeout(e.Ctx, 40*time.Second)
 		defer cancel()
 		if _, err := b.Join(ctx, *guildID, channelID); err != nil {
 			b.Log.Error("join failed", "guild_id", guildID, "err", err)
-			return followup(e, "接続に失敗しました: "+err.Error())
+			return deferredReply(e, "接続に失敗しました: "+err.Error())
 		}
-		return followup(e, fmt.Sprintf("`%s` に接続しました。", channelID))
+		return deferredReply(e, fmt.Sprintf("`%s` に接続しました。", channelID))
 	}
 }
 
@@ -432,23 +491,44 @@ func handleLeave(b *bot.Bot) handler.SlashCommandHandler {
 		if guildID == nil {
 			return reply(e, "DMでは使えません。")
 		}
-		if b.Client.VoiceManager.GetConn(*guildID) == nil {
+		channelID, ok := userVoiceChannel(b, e, *guildID)
+		if !ok {
+			return reply(e, "先にVCに接続してください。")
+		}
+		current := reservedChannel(b, *guildID)
+		if current == 0 {
 			return reply(e, "接続していません。")
 		}
-		ctx, cancel := context.WithTimeout(e.Ctx, 10*time.Second)
+		if current != channelID {
+			return reply(e, "ボットの接続しているVCに接続していないようです。")
+		}
+		if err := e.DeferCreateMessage(false); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(e.Ctx), 10*time.Second)
 		defer cancel()
-		b.Players.Remove(*guildID)
-		b.Leave(ctx, *guildID)
-		return e.CreateMessage(discord.MessageCreate{Content: "切断しました。"})
+		if !b.LeaveChannel(ctx, *guildID, channelID) {
+			return deferredReply(e, "接続先が変わったため、切断しませんでした。")
+		}
+		return deferredReply(e, "切断しました。")
 	}
 }
 
-func handleHelp(b *bot.Bot) handler.SlashCommandHandler {
+func handleHelp(commandIDs map[snowflake.ID]map[string]snowflake.ID) handler.SlashCommandHandler {
 	return func(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 		reg := registry()
 		lines := make([]string, 0, len(reg))
+		guildID := e.GuildID()
+		var idsByName map[string]snowflake.ID
+		if guildID != nil {
+			idsByName = commandIDs[*guildID]
+		}
 		for _, c := range reg {
-			lines = append(lines, fmt.Sprintf("`/%s`: %s", c.name, c.description))
+			mention := fmt.Sprintf("`/%s`", c.name)
+			if commandID, ok := idsByName[c.name]; ok {
+				mention = discord.SlashCommandMention(commandID, c.name)
+			}
+			lines = append(lines, fmt.Sprintf("%s: %s", mention, c.description))
 		}
 		return e.CreateMessage(discord.MessageCreate{Embeds: []discord.Embed{{
 			Title: "コマンド一覧",
@@ -464,27 +544,72 @@ func handleHelp(b *bot.Bot) handler.SlashCommandHandler {
 func activePlayer(b *bot.Bot, e *handler.CommandEvent) (*player.Player, error) {
 	guildID := e.GuildID()
 	if guildID == nil {
-		return nil, reply(e, "DMでは使えません。")
+		return nil, replyError(e, "DMでは使えません。")
 	}
 	channelID, ok := userVoiceChannel(b, e, *guildID)
 	if !ok {
-		return nil, reply(e, "先にVCに接続してください。")
+		return nil, replyError(e, "先にVCに接続してください。")
 	}
 	p, ok := b.Players.Get(*guildID)
-	if !ok || currentChannel(b, *guildID) == 0 {
-		return nil, reply(e, "現在、ボットはどのVCにも参加していません。")
+	if !ok {
+		return nil, replyError(e, "現在、ボットはどのVCにも参加していません。")
 	}
-	if currentChannel(b, *guildID) != channelID {
-		return nil, reply(e, "ボットの接続しているVCに接続していないようです。")
+	playerChannel := reservedChannel(b, *guildID)
+	if playerChannel == 0 {
+		return nil, replyError(e, "現在、ボットはどのVCにも参加していません。")
+	}
+	if playerChannel != channelID {
+		return nil, replyError(e, "ボットの接続しているVCに接続していないようです。")
 	}
 	return p, nil
 }
 
+func replyError(e *handler.CommandEvent, content string) error {
+	if err := reply(e, content); err != nil {
+		return err
+	}
+	return errInteractionHandled
+}
+
+func activePlayerError(err error) error {
+	if errors.Is(err, errInteractionHandled) {
+		return nil
+	}
+	return err
+}
+
+var errInteractionHandled = errors.New("interaction already answered")
+
+func reservedChannel(b *bot.Bot, guildID snowflake.ID) snowflake.ID {
+	if channelID := currentChannel(b, guildID); channelID != 0 {
+		return channelID
+	}
+	if p, ok := b.Players.Get(guildID); ok {
+		return p.ChannelID()
+	}
+	return 0
+}
+
+func validatePlayChannel(b *bot.Bot, guildID, userID, channelID snowflake.ID) error {
+	voiceChannel, ok := cachedVoiceChannel(b, guildID, userID)
+	if !ok || voiceChannel != channelID {
+		return errors.New("先にVCに接続してください。")
+	}
+	if current := reservedChannel(b, guildID); current != 0 && current != channelID {
+		return errors.New("ボットの接続しているVCに接続していないようです。")
+	}
+	return nil
+}
+
 // userVoiceChannel returns the caller's current voice channel.
 func userVoiceChannel(b *bot.Bot, e *handler.CommandEvent, guildID snowflake.ID) (snowflake.ID, bool) {
-	vs, ok := b.Client.Caches.VoiceState(guildID, e.User().ID)
+	return cachedVoiceChannel(b, guildID, e.User().ID)
+}
+
+func cachedVoiceChannel(b *bot.Bot, guildID, userID snowflake.ID) (snowflake.ID, bool) {
+	vs, ok := b.Client.Caches.VoiceState(guildID, userID)
 	if !ok || vs.ChannelID == nil {
-		b.Log.Debug("voice state missing from cache", "guild_id", guildID, "user_id", e.User().ID)
+		b.Log.Debug("voice state missing from cache", "guild_id", guildID, "user_id", userID)
 		return 0, false
 	}
 	return *vs.ChannelID, true
@@ -492,11 +617,7 @@ func userVoiceChannel(b *bot.Bot, e *handler.CommandEvent, guildID snowflake.ID)
 
 // currentChannel is the channel the bot's voice connection is in, if any.
 func currentChannel(b *bot.Bot, guildID snowflake.ID) snowflake.ID {
-	conn := b.Client.VoiceManager.GetConn(guildID)
-	if conn == nil {
-		return 0
-	}
-	if ch := conn.ChannelID(); ch != nil {
+	if ch := b.CurrentChannel(guildID); ch != nil {
 		return *ch
 	}
 	return 0
@@ -509,10 +630,19 @@ func reply(e *handler.CommandEvent, content string) error {
 	})
 }
 
-// followup answers a command that already deferred its response.
-func followup(e *handler.CommandEvent, content string) error {
-	_, err := e.CreateFollowupMessage(discord.MessageCreate{Content: content})
+// deferredReply edits the original response to a deferred command.
+func deferredReply(e *handler.CommandEvent, content string) error {
+	_, err := e.UpdateInteractionResponse(discord.MessageUpdate{
+		Content:         &content,
+		AllowedMentions: noMentions,
+	})
 	return err
+}
+
+var noMentions = &discord.AllowedMentions{
+	Parse: []discord.AllowedMentionType{},
+	Roles: []snowflake.ID{},
+	Users: []snowflake.ID{},
 }
 
 func ptr[T any](v T) *T { return &v }

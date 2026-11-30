@@ -5,21 +5,19 @@ import (
 	"sync"
 
 	"github.com/disgoorg/snowflake/v2"
-
-	"github.com/blueshapes/gomusic/internal/audio"
 )
 
 // Manager keeps one player per guild.
 type Manager struct {
 	voice Voice
-	cache *audio.Cache
+	cache PlaybackSource
 	log   *slog.Logger
 
 	mu      sync.Mutex
 	players map[snowflake.ID]*Player
 }
 
-func NewManager(voice Voice, cache *audio.Cache, log *slog.Logger) *Manager {
+func NewManager(voice Voice, cache PlaybackSource, log *slog.Logger) *Manager {
 	return &Manager{voice: voice, cache: cache, log: log, players: make(map[snowflake.ID]*Player)}
 }
 

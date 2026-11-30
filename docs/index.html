@@ -55,7 +55,7 @@
 
 <h1>gomusic <span class="muted">/ musicord のGo移植</span></h1>
 <p class="sub">
-  最終更新: 2026-11-03 ・ 対象: <code>github.com/blueshapes/gomusic</code>（M1〜M4 実装済み、Docker は未着手）
+  最終更新: 2026-11-30 ・ 対象: <code>github.com/blueshapes/gomusic</code>
 </p>
 
 <nav>
@@ -82,8 +82,8 @@
 <pre><code>Discord slash command
   → disgo handler（goroutineで実行）
     → player.Manager（ギルドごとに1つの Player）
-      → audio.Cache（yt-dlp | ffmpeg → cache/&lt;videoID&gt;.ogg）
-      → audio.Reader（ogg パケット = 20ms フレーム）
+      → audio.Cache（録音済み音源をキャッシュ、ライブ音源は直接読み出し）
+      → audio.FrameReader（Ogg/Opus パケット = 20ms フレーム）
         → voice.Conn（DAVE/E2EE で暗号化して送出）</code></pre>
 
 <div class="grid2">
@@ -102,8 +102,7 @@
     <ul>
       <li>Lavalink / LavaSrc / 外部音声サーバ（不要）</li>
       <li>ffmpeg による通常再生時の再エンコード（パススルー優先）</li>
-      <li>ライブ配信の再生（キャッシュが確定しないため拒否）</li>
-      <li>音源のストリーミング開始（DL完了後に再生を開始する）</li>
+      <li>録音済み音源のストリーミング開始（DL完了後に再生を開始する）</li>
     </ul>
   </div>
 </div>
@@ -189,21 +188,21 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   <tbody>
     <tr>
       <td><code>/play</code> <code>/p</code></td>
-      <td><code>query</code>（必須）</td>
-      <td>URL なら動画/プレイリストを解決してキューへ。文字列なら <code>ytsearch5</code> の結果を<strong>セレクトメニュー</strong>で提示し、選ばれた1曲をキューへ</td>
+      <td><code>query</code>（必須）、<code>select</code>（任意）</td>
+      <td>URL は曲、プレイリスト、ライブ配信をキューへ。文字検索は先頭曲を追加。<code>select:true</code> で最大5件から実行者が選択できる</td>
     </tr>
     <tr><td><code>/pause</code></td><td>—</td><td>一時停止／再開のトグル。位置は止まる</td></tr>
     <tr><td><code>/skip</code></td><td>—</td><td>現在の曲を打ち切り、次の曲へ</td></tr>
-    <tr><td><code>/seek</code></td><td><code>position</code>（<code>90</code> / <code>1:30</code> / <code>1:02:03</code>）</td><td>絶対位置のみ。曲長を超える指定は拒否。相対指定（<code>+10</code>）は非対応</td></tr>
+    <tr><td><code>/seek</code></td><td><code>position</code>（<code>90</code> / <code>1:30</code> / <code>1:02:03</code>）</td><td>録音済み音源で曲長内の絶対位置へ移動</td></tr>
     <tr><td><code>/volume</code></td><td><code>percent</code>（0〜200）</td><td>ギルド単位の音量。100%は無変換、それ以外は1フレームごとにデコード→ゲイン→エンコード</td></tr>
-    <tr><td><code>/nowplaying</code> <code>/np</code></td><td>—</td><td>曲名・プログレスバー・経過/長さ・投稿者・次の曲。<span class="muted">一時停止中は曲名に「(一時停止中)」</span></td></tr>
+    <tr><td><code>/nowplaying</code> <code>/np</code></td><td>—</td><td>曲名・再生位置・投稿者・次の曲。ライブ配信は経過時間を表示</td></tr>
     <tr><td><code>/queue</code> <code>/q</code></td><td><code>page</code>（任意, 1〜）</td><td>待機中キューを10件/ページで表示（現在の曲は含まない）</td></tr>
     <tr><td><code>/shuffle</code></td><td>—</td><td>待機キューをシャッフル</td></tr>
     <tr><td><code>/clear</code></td><td>—</td><td>待機キューを空にする（現在の曲は鳴り続ける）</td></tr>
     <tr><td><code>/loop</code></td><td><code>type</code>: <code>off</code> / <code>queue</code></td><td><code>queue</code> は曲終了時に末尾へ再追加（単曲ループは無し）</td></tr>
     <tr><td><code>/join</code></td><td>—</td><td>実行者と同じVCへ接続（無音）。動作確認用</td></tr>
     <tr><td><code>/leave</code> <code>/disconnect</code> <code>/dc</code> <code>/kick</code> <code>/stop</code> <code>/quit</code></td><td>—</td><td>切断してキューを破棄</td></tr>
-    <tr><td><code>/help</code></td><td>—</td><td>コマンド一覧（<code>/name: 説明</code> 形式。メンション形式ではない）</td></tr>
+    <tr><td><code>/help</code></td><td>—</td><td>登録済みのコマンドをクリックできる一覧</td></tr>
     <tr><td><code>/ping</code></td><td>—</td><td>疎通確認</td></tr>
   </tbody>
 </table>
@@ -213,7 +212,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   <thead><tr><th>状況</th><th>応答（ephemeral）</th></tr></thead>
   <tbody>
     <tr><td>実行者がVCに居ない</td><td>先にVCに接続してください。</td></tr>
-    <tr><td>ボットがどのVCにも居ない（<code>/play</code> 以外）</td><td>現在、ボットはどのVCにも参加していません。</td></tr>
+    <tr><td>ボットがどのVCにも居ない（<code>/play</code>・<code>/join</code> 以外）</td><td>現在、ボットはどのVCにも参加していません。</td></tr>
     <tr><td>実行者とボットが別のVC</td><td>ボットの接続しているVCに接続していないようです。</td></tr>
     <tr><td>DMで実行</td><td>DMでは使えません。</td></tr>
   </tbody>
@@ -227,30 +226,30 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   <thead><tr><th>入力</th><th>コマンド</th><th>実測</th></tr></thead>
   <tbody>
     <tr><td>検索語</td><td><code>yt-dlp -J --flat-playlist --no-warnings --playlist-end N "ytsearchN:query"</code></td><td>5件で約1.8s、100件で約2.5s</td></tr>
-    <tr><td>URL（動画/プレイリスト）</td><td><code>yt-dlp -J --no-playlist --flat-playlist --no-warnings URL</code></td><td>プレイリスト123件で約2.6s</td></tr>
+    <tr><td>URL（動画/プレイリスト）</td><td><code>yt-dlp -J --flat-playlist --no-warnings -- URL</code></td><td>プレイリスト123件で約2.6s</td></tr>
   </tbody>
 </table>
 <p class="muted">
   <code>--flat-playlist</code> を使うのは、完全展開が約5倍遅いため（5件で8.6s vs 1.8s）。
-  その代償として <code>is_live</code> が取れないので、ライブ判定はダウンロード時に回している。
-  動画+リストのURL（<code>&amp;list=RD...</code>）は <code>--no-playlist</code> により単曲扱い。
+  取得できる場合はメタデータの <code>live_status</code> または <code>is_live</code> を使ってライブを判別する。
+  動画とリストを含むURLも、抽出結果がプレイリストなら上限まで展開する。
 </p>
 
 <h3>2. キャッシュ生成（<code>audio.Cache.Prepare</code>）</h3>
 <pre><code>yt-dlp -f "bestaudio[ext=webm]/bestaudio/best" \
        --match-filter "!is_live" --no-playlist --playlist-items 1 -o - URL
-  | ffmpeg -i pipe:0 -vn -map 0:a -c:a copy -f ogg cache/&lt;id&gt;.ogg.part
+  | ffmpeg -i pipe:0 -vn -map 0:a:0 -c:a copy -f ogg cache/&lt;key&gt;.ogg.part
   → 先頭5パケットを検証（20ms かつ 1275バイト以下）
   → 不合格なら -c:a libopus -b:a 96k -ar 48000 -ac 2 -frame_duration 20 で作り直す
   → os.Rename(.part → .ogg) で確定（原子的）</code></pre>
 <ul>
   <li><strong>パススルー優先</strong>: 再エンコードは「詰め替えで済まないソース」だけ。完了ログに <code>mode=passthrough</code> / <code>mode=re-encoded</code> が出る</li>
-  <li><strong>合流</strong>: 同じ videoID への同時要求は1ジョブを共有（<code>inflight</code> マップ）</li>
-  <li><strong>同時実行</strong>: <code>audio.concurrency</code> 本のセマフォ</li>
+  <li><strong>合流</strong>: 同じ配信元と曲IDへの同時要求は1ジョブを共有。全要求が取り消された時点でDLを中断</li>
+  <li><strong>同時実行</strong>: 録音済み音源の準備とライブ配信を合計して <code>audio.concurrency</code> が上限</li>
   <li><strong>タイムアウト</strong>: 1曲10分。超過時は <code>yt-dlp timed out</code></li>
   <li><strong>キャッシュヒット</strong>: <code>os.Stat</code> のみ＋mtime 更新（LRU用）。ダウンロードしない</li>
   <li><strong>削除</strong>: 生成完了のたびに総量を確認し、<code>max_cache_mb</code> を超えていれば mtime 昇順に削除</li>
-  <li><strong>ライブ拒否</strong>: <code>--match-filter "!is_live"</code>。ライブはファイルが完成しないため</li>
+  <li><strong>ライブ再生</strong>: yt-dlp の出力を FFmpeg で20msのOpusに変換し、その場で読み出す。ディスクキャッシュは使わない</li>
 </ul>
 
 <h3>3. ダウンロードが走るタイミング</h3>
@@ -258,8 +257,8 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   <thead><tr><th>契機</th><th>内容</th></tr></thead>
   <tbody>
     <tr><td><code>/play</code> 直後（非同期）</td><td>その呼び出しで渡された<strong>先頭3曲</strong>を <code>go prefetch()</code>。キューの位置ではなく「呼び出し単位」である点に注意</td></tr>
-    <tr><td>曲の切り替え時</td><td><code>advance()</code> が次の曲を <code>Prepare</code>。未キャッシュならここでDL（その間は無音）</td></tr>
-    <tr><td>その他のコマンド</td><td>一切ダウンロードしない（<code>/seek</code> も不可。既存ファイルの読み直しのみ）</td></tr>
+    <tr><td>曲の切り替え時</td><td>次の曲の準備をバックグラウンドで実行。未キャッシュの曲は準備中に無音になり、失敗した曲は飛ばして次へ進む</td></tr>
+    <tr><td>シーク</td><td>キャッシュ済みの既存ファイルを読み直す</td></tr>
   </tbody>
 </table>
 
@@ -295,12 +294,12 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
 <ul>
   <li>ギルドごとに <code>player.Player</code>（<code>Manager</code> が map で保持）。永続化はしない</li>
   <li><code>queue</code> は「待機中の曲」のみ。<code>current</code> は別フィールド</li>
-  <li>すべての状態変更は <code>sync.Mutex</code> 保護。DL・接続は <code>advance()</code> のgoroutineで行う</li>
+  <li>ギルドごとに再生状態を管理。音源の準備や接続はバックグラウンドで行い、スキップ・切断済みの曲は再生に戻さない</li>
 </ul>
 
 <h3>8. 自動退出</h3>
 <ul>
-  <li><code>GuildVoiceLeave</code>: 抜けた人がボットと同じVCの最後の人間なら切断＋Player破棄（判定は <code>Member.User.Bot</code> でボットを除外、自分自身も除外）</li>
+  <li>最後の利用者がVCを退出または移動したら切断してPlayerを破棄。ボットは利用者数に含めない</li>
   <li><code>GuildVoiceStateUpdate</code>: ボット自身が切断された（キック等）場合は voice conn と Player を掃除</li>
 </ul>
 
@@ -393,7 +392,7 @@ docker compose logs -f</code></pre>
     <tr><td><code>.github/workflows/image.yml</code></td><td><code>v*.*.*</code> タグ（release-please のリリースPRをマージした時）/ PR（Dockerfile・Go 関連の変更のビルド検証のみ）/ 手動</td>
       <td><code>ghcr.io/&lt;owner&gt;/&lt;repo&gt;</code> へ <code>linux/amd64,linux/arm64</code> のマルチアーキイメージをビルド＆プッシュ（PR ではビルド検証のみ）</td></tr>
     <tr><td><code>.github/workflows/release-please.yml</code></td><td>main への push</td>
-      <td>conventional commits からリリースPR（CHANGELOG + 版上げ）を作成。<strong>そのPRをマージした時点でタグが打たれ、イメージが配布される</strong></td></tr>
+      <td>conventional commits からリリースPR（CHANGELOG + 版上げ）を作成。マージでソースのタグとリリースを作成</td></tr>
   </tbody>
 </table>
 
@@ -403,7 +402,7 @@ docker compose logs -f</code></pre>
   <tbody>
     <tr><td>1. 変更を貯める</td><td>Renovate のPRや通常のPRを main にマージ（<code>fix:</code> / <code>feat:</code> などの conventional commit）</td></tr>
     <tr><td>2. リリースPR</td><td><code>chore(main): release x.y.z</code> が自動で作成・更新される（CHANGELOG とバージョン）</td></tr>
-    <tr><td>3. マージしてリリース</td><td>そのPRをマージ → タグ <code>vx.y.z</code> が作られ <code>image.yml</code> が走る → <code>ghcr.io/…:x.y.z</code> / <code>:x.y</code> / <code>:latest</code></td></tr>
+    <tr><td>3. マージしてリリース</td><td>PRをマージし、GitHub のリリースタグと GHCR の各イメージタグを確認する</td></tr>
   </tbody>
 </table>
 <p class="muted">
@@ -413,8 +412,8 @@ docker compose logs -f</code></pre>
 </p>
 <p>
   タグは ブランチ名 / <code>sha-xxxxxxx</code> / リリースタグ（<code>v0.1.0</code> → <code>0.1.0</code> / <code>0.1</code>）。
-  <code>latest</code> は<strong>リリースタグのときだけ</strong>付く（＝<code>latest</code> は常に最新リリースを指す）。
-  main への通常の push ではイメージを作らないので、依存更新などはリリースPRをマージするまで配布されない。
+  <code>latest</code> は、リリースタグからのイメージ公開が成功したときに更新される。
+  自動生成されたタグで公開ワークフローが起動しない場合は、公開済みのタグを確認するか、対象ソースをビルドする。
 </p>
 
 <h3>依存更新（Renovate）</h3>
@@ -425,7 +424,7 @@ docker compose logs -f</code></pre>
     <tr><td>PRの頻度</td><td>常時（週次ゲート無し）。<code>github-actions</code> / <code>gomod</code> / ベースイメージはグループ化。マージ後は release-please のリリースPRに溜まり、それをマージした時点で配布</td></tr>
     <tr><td>actions の soak</td><td><code>minimumReleaseAge: 3 days</code>（公開直後の乗っ取り回避）</td></tr>
     <tr><td>actions.lock</td><td>Renovate が更新時に <code>gh actions-lock</code> を内部実行して再生成（<code>constraints.ghActionsLock: v0.4.0</code> でツール版を固定）。<code>pinDigests</code> は使わない</td></tr>
-    <tr><td>yt-dlp</td><td>Dockerfile の <code>ARG</code> と workflow の <code>env</code> を customManager（regex + github-releases）で同時更新</td></tr>
+    <tr><td>yt-dlp</td><td>Dockerfile の <code>ARG YTDLP_VERSION</code> を更新。ローカルのComposeビルドとCIが同じ値を使う</td></tr>
   </tbody>
 </table>
 
@@ -453,8 +452,7 @@ docker compose logs -f</code></pre>
   lockfile の強制が使えない環境（GHES 等）に持っていく場合は、参照を<strong>フルSHAに固定</strong>する形へ戻すこと
   （その場合は <code># ghasec-ignore</code> を外す）。
 </p>
-<pre><code>docker pull ghcr.io/blueshapes/gomusic:latest   # 公開設定にしていれば
-docker compose pull &amp;&amp; docker compose up -d</code></pre>
+<pre><code>docker compose up -d --build   # 現在のソースからビルドして起動</code></pre>
 <p class="muted">
   GHCR のパッケージは既定で<strong>非公開</strong>。誰でも pull できるようにするなら
   GitHub の Packages 設定で公開に変更する（または <code>docker login ghcr.io</code> でPATを使う）。
@@ -471,11 +469,10 @@ docker compose pull &amp;&amp; docker compose up -d</code></pre>
   <tbody>
     <tr><td>長尺曲（1時間超）の開始待ち</td><td class="warn">DL完了まで再生しない</td><td>1時間物は約56MB、回線次第で数十秒待つ。ストリーミング開始は未実装</td></tr>
     <tr><td>プリフェッチ範囲</td><td class="warn">呼び出し単位の先頭3曲</td><td>プレイリストの4曲目以降は曲間DL。単発 <code>/play</code> を並べると全曲プリフェッチされる（不揃い）</td></tr>
-    <tr><td>音量の永続化</td><td class="warn">メモリのみ</td><td>再起動で100%。VC退出でも保持</td></tr>
+    <tr><td>音量の永続化</td><td class="warn">メモリのみ</td><td>VC退出またはBotの再起動で100%に戻る</td></tr>
     <tr><td>相対シーク</td><td>非対応</td><td><code>+10</code> / <code>-10</code> は受け付けない</td></tr>
     <tr><td>単曲ループ</td><td>非対応</td><td><code>off</code> / <code>queue</code> のみ</td></tr>
-    <tr><td><code>/help</code> のメンション表示</td><td>非対応</td><td>コマンドIDの収集が必要なため <code>/name: 説明</code> 形式</td></tr>
-    <tr><td>退出時のDLキャンセル</td><td class="warn">進行中のDLは止まらない</td><td><code>context.Background()</code> で走るため最後まで走り切る（キャッシュには残る）</td></tr>
+    <tr><td>ライブ配信からのシークとループ</td><td>非対応</td><td>配信は到着順に再生し、終了した配信はループに戻さない</td></tr>
     <tr><td>Docker イメージの実ビルド検証</td><td class="warn">未検証</td><td>Dockerfile / compose.yaml は用意済みだが、開発機に Docker が無いためビルド未実施</td></tr>
   </tbody>
 </table>

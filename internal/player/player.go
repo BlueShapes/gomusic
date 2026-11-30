@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"math/rand/v2"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,161 +30,364 @@ type Voice interface {
 	Join(ctx context.Context, guildID, channelID snowflake.ID) (voice.Conn, error)
 }
 
+// PlaybackSource is the part of the cache the player needs.
+type PlaybackSource interface {
+	Prepared(track audio.Track) bool
+	Prepare(ctx context.Context, track audio.Track) (string, error)
+	OpenTrack(ctx context.Context, track audio.Track) (audio.FrameReader, error)
+}
+
 // Player owns one guild's queue and voice playback.
 type Player struct {
 	guildID snowflake.ID
 	voice   Voice
-	cache   *audio.Cache
+	cache   PlaybackSource
 	log     *slog.Logger
 
-	mu        sync.Mutex
-	queue     []audio.Track
-	current   *audio.Track
-	channelID snowflake.ID
-	loop      LoopType
-	playing   bool
-	destroyed bool
-	provider  *provider
-	volume    int
+	mu          sync.Mutex
+	installMu   sync.Mutex
+	queue       []audio.Track
+	current     *audio.Track
+	channelID   snowflake.ID
+	loop        LoopType
+	paused      bool
+	destroyed   bool
+	generation  uint64
+	trackCancel context.CancelFunc
+	provider    *trackSource
+	feed        *provider
+	feedConn    voice.Conn
+	volume      int
+	lifetime    context.Context
+	cancelLife  context.CancelFunc
 }
 
-func New(guildID snowflake.ID, v Voice, cache *audio.Cache, log *slog.Logger) *Player {
-	return &Player{guildID: guildID, voice: v, cache: cache, log: log, volume: 100}
+func New(guildID snowflake.ID, v Voice, cache PlaybackSource, log *slog.Logger) *Player {
+	lifetime, cancel := context.WithCancel(context.Background())
+	return &Player{guildID: guildID, voice: v, cache: cache, log: log, volume: 100, lifetime: lifetime, cancelLife: cancel}
 }
 
-// Enqueue adds tracks and starts playback if nothing is playing. Preparing the
-// first track happens in the background so commands answer immediately.
-func (p *Player) Enqueue(channelID snowflake.ID, tracks ...audio.Track) {
-	if len(tracks) == 0 {
-		return
+// playback is the one reserved queue item allowed to prepare for a player.
+type playback struct {
+	generation uint64
+	track      audio.Track
+	channelID  snowflake.ID
+	ctx        context.Context
+}
+
+// Enqueue adds tracks and starts playback if nothing is playing. The first
+// track is prepared in the background so commands can answer immediately.
+func (p *Player) Enqueue(channelID snowflake.ID, tracks ...audio.Track) bool {
+	if channelID == 0 || len(tracks) == 0 {
+		return false
 	}
 
 	p.mu.Lock()
-	p.channelID = channelID
-	p.queue = append(p.queue, tracks...)
-	start := !p.playing
-	if start {
-		p.playing = true
+	if p.destroyed || (p.channelID != 0 && p.channelID != channelID) {
+		p.mu.Unlock()
+		return false
 	}
+	if p.channelID == 0 {
+		p.channelID = channelID
+	}
+	p.queue = append(p.queue, tracks...)
+	next := p.reserveLocked()
+	prefetchCtx := p.lifetime
 	p.mu.Unlock()
 
-	// warm the next few so the queue does not stall on downloads
-	for i, t := range tracks {
+	for i, track := range tracks {
 		if i >= 3 {
 			break
 		}
-		go p.prefetch(t)
+		if !track.Live && !p.cache.Prepared(track) {
+			go p.prefetch(prefetchCtx, track)
+		}
 	}
-	if start {
-		go p.advance(context.Background())
+	if next != nil {
+		go p.play(next)
+	}
+	return true
+}
+
+func (p *Player) prefetch(ctx context.Context, track audio.Track) {
+	if _, err := p.cache.Prepare(ctx, track); err != nil && ctx.Err() == nil {
+		p.log.Debug("prefetch failed", "id", track.ID, "err", err)
 	}
 }
 
-func (p *Player) prefetch(t audio.Track) {
-	if p.cache.Prepared(t.ID) {
-		return
+// reserveLocked removes exactly one next item and marks it current before any
+// work leaves the state lock. That keeps concurrent enqueue, skip and EOF
+// events from starting the same queue item twice.
+func (p *Player) reserveLocked() *playback {
+	if p.destroyed || p.current != nil || len(p.queue) == 0 {
+		return nil
 	}
-	if _, err := p.cache.Prepare(context.Background(), t); err != nil {
-		p.log.Debug("prefetch failed", "id", t.ID, "err", err)
-	}
-}
 
-// advance prepares and starts the next track. It runs in its own goroutine: it
-// downloads, joins voice and swaps the OpusFrameProvider.
-func (p *Player) advance(ctx context.Context) {
-	p.mu.Lock()
-	if p.destroyed {
-		p.mu.Unlock()
-		return
-	}
-	if len(p.queue) == 0 {
-		p.current = nil
-		p.playing = false
-		p.provider = nil
-		p.mu.Unlock()
-		p.log.Info("queue drained")
-		return
-	}
 	track := p.queue[0]
+	p.queue[0] = audio.Track{}
 	p.queue = p.queue[1:]
 	p.current = &track
-	channelID := p.channelID
-	p.mu.Unlock()
-
-	stop := func(err error) {
-		p.log.Error("playback failed", "id", track.ID, "err", err)
-		p.mu.Lock()
-		p.current = nil
-		p.playing = false
-		p.provider = nil
-		p.mu.Unlock()
+	p.paused = false
+	p.generation++
+	ctx, cancel := context.WithCancel(context.Background())
+	p.trackCancel = cancel
+	return &playback{
+		generation: p.generation,
+		track:      track,
+		channelID:  p.channelID,
+		ctx:        ctx,
 	}
-
-	path, err := p.cache.Prepare(ctx, track)
-	if err != nil {
-		stop(err)
-		return
-	}
-	conn, err := p.voice.Join(ctx, p.guildID, channelID)
-	if err != nil {
-		stop(err)
-		return
-	}
-	reader, err := audio.Open(path)
-	if err != nil {
-		stop(err)
-		return
-	}
-
-	prov := &provider{reader: reader, log: p.log}
-	prov.onEnd = func() { p.onTrackEnd(track) }
-
-	p.mu.Lock()
-	prov.SetVolume(p.volume)
-	if p.destroyed {
-		p.mu.Unlock()
-		prov.Close()
-		return
-	}
-	p.provider = prov
-	p.mu.Unlock()
-
-	conn.SetOpusFrameProvider(prov)
-	p.log.Info("now playing", "id", track.ID, "title", track.Title, "duration", track.Duration)
 }
 
-func (p *Player) onTrackEnd(finished audio.Track) {
+func (p *Player) play(next *playback) {
+	reader, err := p.cache.OpenTrack(next.ctx, next.track)
+	if err != nil {
+		p.failed(next, "prepare track", err)
+		return
+	}
+	if next.ctx.Err() != nil || !p.isCurrent(next.generation) {
+		closeReader(reader)
+		return
+	}
+
+	conn, err := p.voice.Join(next.ctx, p.guildID, next.channelID)
+	if err != nil {
+		closeReader(reader)
+		p.failed(next, "join voice channel", err)
+		return
+	}
+	var connectedChannel *snowflake.ID
+	if conn != nil {
+		connectedChannel = conn.ChannelID()
+	}
+	if connectedChannel == nil || *connectedChannel != next.channelID {
+		closeReader(reader)
+		p.failed(next, "join voice channel", errors.New("voice connection is not in the requested channel"))
+		return
+	}
+	if next.ctx.Err() != nil || !p.isCurrent(next.generation) {
+		closeReader(reader)
+		return
+	}
+
+	var source *trackSource
+	source = &trackSource{
+		reader: reader,
+		log:    p.log,
+		ended: func(natural bool) {
+			p.onTrackEnd(next.generation, next.track, source, natural)
+		},
+	}
+
+	p.installMu.Lock()
+	defer p.installMu.Unlock()
+
 	p.mu.Lock()
-	if p.destroyed {
+	if !p.isCurrentLocked(next.generation) {
+		p.mu.Unlock()
+		source.close()
+		return
+	}
+	feed := p.feed
+	registerFeed := feed == nil || !sameConnection(p.feedConn, conn)
+	if registerFeed {
+		feed = &provider{}
+		p.feed = feed
+		p.feedConn = conn
+	}
+	p.mu.Unlock()
+
+	if registerFeed {
+		conn.SetOpusFrameProvider(feed)
+	}
+
+	p.mu.Lock()
+	if !p.isCurrentLocked(next.generation) {
+		p.mu.Unlock()
+		source.close()
+		return
+	}
+	oldSource := p.provider
+	p.provider = source
+	source.SetVolume(p.volume)
+	source.SetPaused(p.paused)
+	feed.set(source)
+	p.mu.Unlock()
+
+	if oldSource != nil && oldSource != source {
+		oldSource.close()
+	}
+	p.log.Info("now playing", "id", next.track.ID, "title", next.track.Title, "duration", next.track.Duration)
+}
+
+func sameConnection(a, b voice.Conn) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	av, bv := reflect.ValueOf(a), reflect.ValueOf(b)
+	if av.Type() != bv.Type() {
+		return false
+	}
+	if av.Type().Comparable() {
+		return av.Interface() == bv.Interface()
+	}
+	if av.Kind() == reflect.Pointer {
+		return av.Pointer() == bv.Pointer()
+	}
+	return false
+}
+
+func closeReader(reader audio.FrameReader) {
+	if reader != nil {
+		_ = reader.Close()
+	}
+}
+
+func (p *Player) isCurrent(generation uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.isCurrentLocked(generation)
+}
+
+func (p *Player) isCurrentLocked(generation uint64) bool {
+	return !p.destroyed && p.generation == generation && p.current != nil
+}
+
+func (p *Player) failed(next *playback, operation string, err error) {
+	if next.ctx.Err() != nil {
+		return
+	}
+	p.mu.Lock()
+	if !p.isCurrentLocked(next.generation) {
 		p.mu.Unlock()
 		return
 	}
-	if p.loop == LoopQueue {
+	p.log.Error("playback failed", "operation", operation, "id", next.track.ID, "err", err)
+	p.finishLocked(next.generation)
+	following := p.reserveLocked()
+	channelID := p.channelID
+	generation := p.generation
+	p.mu.Unlock()
+
+	if following != nil {
+		go p.play(following)
+	} else {
+		p.releaseUnusedChannel(channelID, generation)
+	}
+}
+
+func (p *Player) releaseUnusedChannel(channelID snowflake.ID, generation uint64) {
+	currentChannel := snowflake.ID(0)
+	if voice, ok := p.voice.(interface {
+		CurrentChannel(guildID snowflake.ID) *snowflake.ID
+	}); ok {
+		if current := voice.CurrentChannel(p.guildID); current != nil {
+			currentChannel = *current
+		}
+	}
+	if currentChannel == channelID {
+		return
+	}
+	p.mu.Lock()
+	if !p.destroyed && p.generation == generation && p.current == nil && len(p.queue) == 0 && p.channelID == channelID {
+		p.channelID = 0
+	}
+	p.mu.Unlock()
+}
+
+func (p *Player) onTrackEnd(generation uint64, finished audio.Track, source *trackSource, natural bool) {
+	p.mu.Lock()
+	if !p.isCurrentLocked(generation) || p.provider != source {
+		p.mu.Unlock()
+		return
+	}
+	if natural && p.loop == LoopQueue && !finished.Live {
 		p.queue = append(p.queue, finished)
 	}
+	p.finishLocked(generation)
+	following := p.reserveLocked()
+	feed := p.feed
 	p.mu.Unlock()
 
-	p.advance(context.Background())
+	if feed != nil {
+		feed.clear(source)
+	}
+	source.close()
+	if following != nil {
+		go p.play(following)
+	}
 }
 
-// Skip starts the next track immediately.
-func (p *Player) Skip() {
-	p.advance(context.Background())
+func (p *Player) finishLocked(generation uint64) {
+	if p.generation != generation {
+		return
+	}
+	if p.trackCancel != nil {
+		p.trackCancel()
+		p.trackCancel = nil
+	}
+	p.current = nil
+	p.provider = nil
+	p.paused = false
+	p.generation++
 }
 
-// Stop tears the player down (used by /leave).
+// Skip immediately detaches the current audio and starts the next queued track
+// asynchronously. It returns false when there is no active or preparing track.
+func (p *Player) Skip() bool {
+	p.mu.Lock()
+	if p.destroyed || p.current == nil {
+		p.mu.Unlock()
+		return false
+	}
+	generation := p.generation
+	source := p.provider
+	feed := p.feed
+	p.finishLocked(generation)
+	following := p.reserveLocked()
+	p.mu.Unlock()
+
+	if source != nil {
+		if feed != nil {
+			feed.clear(source)
+		}
+		source.close()
+	}
+	if following != nil {
+		go p.play(following)
+	}
+	return true
+}
+
+// Stop tears down the player's state. Bot.Leave owns closing the voice Conn.
 func (p *Player) Stop() {
 	p.mu.Lock()
+	if p.destroyed {
+		p.mu.Unlock()
+		return
+	}
 	p.destroyed = true
+	p.cancelLife()
+	p.generation++
 	p.queue = nil
 	p.current = nil
-	p.playing = false
-	prov := p.provider
+	p.paused = false
+	if p.trackCancel != nil {
+		p.trackCancel()
+		p.trackCancel = nil
+	}
+	source := p.provider
+	feed := p.feed
 	p.provider = nil
+	p.feed = nil
+	p.feedConn = nil
 	p.mu.Unlock()
 
-	if prov != nil {
-		prov.Close()
+	if feed != nil {
+		feed.clear(source)
+	}
+	if source != nil {
+		source.close()
 	}
 }
 
@@ -244,38 +448,36 @@ func (p *Player) Clear() {
 // Position is how far into the current track playback is.
 func (p *Player) Position() time.Duration {
 	p.mu.Lock()
-	prov := p.provider
+	source := p.provider
 	p.mu.Unlock()
-	if prov == nil {
+	if source == nil {
 		return 0
 	}
-	return prov.Position()
+	return source.Position()
 }
 
 // Seek jumps to d inside the current track.
 func (p *Player) Seek(d time.Duration) error {
 	p.mu.Lock()
-	prov := p.provider
+	source := p.provider
 	p.mu.Unlock()
-	if prov == nil {
+	if source == nil {
 		return errors.New("nothing is playing")
 	}
-	return prov.Seek(d)
+	return source.Seek(d)
 }
 
 // SetVolume sets the volume in percent (0-200). Playback at 100% avoids all
 // audio processing; anything else costs a decode+encode per frame.
 func (p *Player) SetVolume(percent int) {
 	percent = max(0, min(percent, 200))
-
 	p.mu.Lock()
 	p.volume = percent
-	prov := p.provider
-	p.mu.Unlock()
-
-	if prov != nil {
-		prov.SetVolume(percent)
+	source := p.provider
+	if source != nil {
+		source.SetVolume(percent)
 	}
+	p.mu.Unlock()
 }
 
 func (p *Player) Volume() int {
@@ -287,22 +489,24 @@ func (p *Player) Volume() int {
 // TogglePause flips pause and reports the new paused state.
 func (p *Player) TogglePause() bool {
 	p.mu.Lock()
-	prov := p.provider
-	p.mu.Unlock()
-	if prov == nil {
+	if p.current == nil {
+		p.mu.Unlock()
 		return false
 	}
-	return prov.TogglePause()
+	p.paused = !p.paused
+	paused := p.paused
+	source := p.provider
+	if source != nil {
+		source.SetPaused(paused)
+	}
+	p.mu.Unlock()
+	return paused
 }
 
 func (p *Player) Paused() bool {
 	p.mu.Lock()
-	prov := p.provider
-	p.mu.Unlock()
-	if prov == nil {
-		return false
-	}
-	return prov.Paused()
+	defer p.mu.Unlock()
+	return p.current != nil && p.paused
 }
 
 func (p *Player) SetLoop(l LoopType) {
@@ -317,48 +521,82 @@ func (p *Player) Loop() LoopType {
 	return p.loop
 }
 
-// provider feeds 20ms opus frames to disgo. Pausing is just returning no
-// frames: disgo then sends silence and clears the speaking flag by itself.
+// provider is installed once on the voice Conn. It follows the current track
+// source atomically so track changes do not race DisGo's audio sender restart.
 type provider struct {
-	reader *audio.Reader
-	log    *slog.Logger
-	onEnd  func()
-
-	volume atomic.Int64 // percent; 100 = passthrough
-	gainer *audio.Gainer
-
-	paused atomic.Bool
-	once   sync.Once
-	mu     sync.Mutex
-	closed bool
+	source atomic.Pointer[trackSource]
 }
 
 func (pr *provider) ProvideOpusFrame() ([]byte, error) {
-	if pr.paused.Load() {
+	source := pr.source.Load()
+	if source == nil {
 		return nil, nil
 	}
+	return source.read()
+}
 
-	pr.mu.Lock()
-	defer pr.mu.Unlock()
-	if pr.closed {
+func (pr *provider) set(source *trackSource) { pr.source.Store(source) }
+
+func (pr *provider) clear(source *trackSource) {
+	if source == nil {
+		pr.source.Store(nil)
+		return
+	}
+	pr.source.CompareAndSwap(source, nil)
+}
+
+func (pr *provider) clearAndClose() {
+	if source := pr.source.Swap(nil); source != nil {
+		source.close()
+	}
+}
+
+func (pr *provider) Close() { pr.clearAndClose() }
+
+type trackSource struct {
+	reader audio.FrameReader
+	log    *slog.Logger
+	ended  func(natural bool)
+
+	volume   atomic.Int64
+	paused   atomic.Bool
+	closed   atomic.Bool
+	position atomic.Int64
+	once     sync.Once
+	readMu   sync.Mutex
+	gainer   *audio.Gainer
+}
+
+func (s *trackSource) read() ([]byte, error) {
+	if s.paused.Load() || s.closed.Load() {
 		return nil, nil
 	}
-
-	frame, err := pr.reader.ReadPacket()
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	if s.paused.Load() || s.closed.Load() {
+		return nil, nil
+	}
+	frame, err := s.reader.ReadPacket()
 	if err != nil {
-		if !errors.Is(err, io.EOF) {
-			pr.log.Warn("read opus packet", "err", err)
+		if s.closed.Load() {
+			return nil, nil
 		}
-		// advance on a different goroutine: SetOpusFrameProvider closes this
-		// provider, which takes pr.mu again.
-		pr.once.Do(func() { go pr.onEnd() })
+		natural := errors.Is(err, io.EOF)
+		if !natural {
+			s.log.Warn("read opus packet", "err", err)
+		}
+		s.once.Do(func() { go s.ended(natural) })
 		return nil, nil
 	}
+	if s.closed.Load() {
+		return nil, nil
+	}
+	s.position.Add(int64(audio.PacketDuration(frame)))
 
-	if v := pr.volume.Load(); v != 100 {
-		out, gerr := pr.gainLocked(frame, float64(v)/100)
-		if gerr != nil {
-			pr.log.Warn("volume processing failed, playing dry", "err", gerr)
+	if volume := s.volume.Load(); volume != 100 {
+		out, err := s.gainLocked(frame, float64(volume)/100)
+		if err != nil {
+			s.log.Warn("volume processing failed, playing dry", "err", err)
 			return frame, nil
 		}
 		return out, nil
@@ -366,53 +604,40 @@ func (pr *provider) ProvideOpusFrame() ([]byte, error) {
 	return frame, nil
 }
 
-// gainLocked changes the volume of one frame, creating the codec pair on first
-// use so a player at 100% never pays for it. Caller holds pr.mu.
-func (pr *provider) gainLocked(frame []byte, gain float64) ([]byte, error) {
-	if pr.gainer == nil {
+func (s *trackSource) gainLocked(frame []byte, gain float64) ([]byte, error) {
+	if s.gainer == nil {
 		g, err := audio.NewGainer()
 		if err != nil {
 			return nil, err
 		}
-		pr.gainer = g
+		s.gainer = g
 	}
-	return pr.gainer.Apply(frame, gain)
+	return s.gainer.Apply(frame, gain)
 }
 
-func (pr *provider) SetVolume(percent int) { pr.volume.Store(int64(percent)) }
+func (s *trackSource) SetVolume(percent int) { s.volume.Store(int64(percent)) }
+func (s *trackSource) SetPaused(paused bool) { s.paused.Store(paused) }
 
-func (pr *provider) Seek(d time.Duration) error {
-	pr.mu.Lock()
-	defer pr.mu.Unlock()
-	if pr.closed {
+func (s *trackSource) Seek(d time.Duration) error {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	if s.closed.Load() {
 		return errors.New("provider closed")
 	}
-	return pr.reader.Seek(d)
+	if err := s.reader.Seek(d); err != nil {
+		return err
+	}
+	s.position.Store(int64(s.reader.Position()))
+	return nil
 }
 
-func (pr *provider) Close() {
-	pr.mu.Lock()
-	defer pr.mu.Unlock()
-	if pr.closed {
+func (s *trackSource) Position() time.Duration {
+	return time.Duration(s.position.Load())
+}
+
+func (s *trackSource) close() {
+	if !s.closed.CompareAndSwap(false, true) {
 		return
 	}
-	pr.closed = true
-	pr.reader.Close()
-}
-
-func (pr *provider) Position() time.Duration {
-	pr.mu.Lock()
-	defer pr.mu.Unlock()
-	if pr.closed {
-		return 0
-	}
-	return pr.reader.Position()
-}
-
-func (pr *provider) Paused() bool { return pr.paused.Load() }
-
-func (pr *provider) TogglePause() bool {
-	paused := !pr.paused.Load()
-	pr.paused.Store(paused)
-	return paused
+	go closeReader(s.reader)
 }
