@@ -475,6 +475,11 @@ func TestPrefetchRetriesCandidateRequeuedDuringCancellation(t *testing.T) {
 	if !player.Enqueue(4, audio.Track{ID: "candidate"}) {
 		t.Fatal("Enqueue rejected the requeued candidate")
 	}
+	select {
+	case call := <-started:
+		t.Fatalf("prefetch call %d started while stale work was still running", call)
+	case <-time.After(30 * time.Millisecond):
+	}
 	close(releaseFirst)
 	select {
 	case call := <-started:
