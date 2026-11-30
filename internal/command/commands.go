@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -40,8 +41,16 @@ func registry() []cmd {
 			options: []discord.ApplicationCommandOption{
 				discord.ApplicationCommandOptionString{Name: "query", Description: "URL または検索語", Required: true},
 				discord.ApplicationCommandOptionBool{Name: "select", Description: "検索結果から再生する曲を選びます"},
+				discord.ApplicationCommandOptionBool{Name: "shuffle", Description: "追加する再生リストをシャッフルします"},
 			},
 			handler: handlePlay,
+		},
+		{
+			name:        "playset",
+			description: "自分の再生リストを保存・再生します",
+			aliases:     []string{"ps"},
+			options:     playsetOptions(),
+			handler:     handlePlayset,
 		},
 		{
 			name:        "pause",
@@ -196,7 +205,17 @@ func Register(b *bot.Bot, commandIDs map[snowflake.ID]map[string]snowflake.ID) *
 			h = c.handler(b)
 		}
 		for _, name := range c.allNames() {
-			r.SlashCommand("/"+name, h)
+			path := "/" + name
+			hasSubcommands := false
+			for _, option := range c.options {
+				if subcommand, ok := option.(discord.ApplicationCommandOptionSubCommand); ok {
+					r.SlashCommand(path+"/"+subcommand.Name, h)
+					hasSubcommands = true
+				}
+			}
+			if !hasSubcommands {
+				r.SlashCommand(path, h)
+			}
 		}
 	}
 	r.Component("/play/{token}", handlePlaySelect(b))
@@ -206,19 +225,13 @@ func Register(b *bot.Bot, commandIDs map[snowflake.ID]map[string]snowflake.ID) *
 
 func handlePlay(b *bot.Bot) handler.SlashCommandHandler {
 	return func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
-		guildID := e.GuildID()
-		if guildID == nil {
-			return reply(e, "DMでは使えません。")
+		channelID, message := playChannel(b, e)
+		if message != "" {
+			return reply(e, message)
 		}
-		channelID, ok := userVoiceChannel(b, e, *guildID)
-		if !ok {
-			return reply(e, "先にVCに接続してください。")
-		}
-		if cur := reservedChannel(b, *guildID); cur != 0 && cur != channelID {
-			return reply(e, "ボットの接続しているVCに接続していないようです。")
-		}
+		guildID := *e.GuildID()
 
-		query := strings.TrimSpace(data.String("query"))
+		query, shuffle := parsePlayQuery(data.String("query"), data.Bool("shuffle"))
 		if query == "" {
 			return reply(e, "URL または検索語を入力してください。")
 		}
@@ -253,21 +266,63 @@ func handlePlay(b *bot.Bot) handler.SlashCommandHandler {
 			return deferredReply(e, "曲の取得に失敗しました。")
 		}
 
-		if err := validatePlayChannel(b, *guildID, e.User().ID, channelID); err != nil {
-			return deferredReply(e, err.Error())
-		}
 		if choose {
+			if err := validatePlayChannel(b, guildID, e.User().ID, channelID); err != nil {
+				return deferredReply(e, err.Error())
+			}
 			return sendSearchMenu(e, channelID, e.User().ID, tracks)
 		}
-		p := b.Players.GetOrCreate(*guildID)
-		if !p.Enqueue(channelID, tracks...) {
-			return deferredReply(e, "ボットの接続しているVCに接続していないようです。")
+		if shuffle && isURL {
+			shuffleTracks(tracks)
+		}
+		if err := enqueueTracks(b, guildID, e.User().ID, channelID, tracks); err != nil {
+			return deferredReply(e, err.Error())
 		}
 		if len(tracks) == 1 {
 			return deferredReply(e, fmt.Sprintf("`%s` をキューに追加しました。", tracks[0].Title))
 		}
 		return deferredReply(e, fmt.Sprintf("%d曲をキューに追加しました。", len(tracks)))
 	}
+}
+
+func parsePlayQuery(query string, shuffle bool) (string, bool) {
+	query = strings.TrimSpace(query)
+	fields := strings.Fields(query)
+	if len(fields) == 2 && audio.IsURL(fields[0]) && strings.EqualFold(fields[1], "shuffle") {
+		return fields[0], true
+	}
+	return query, shuffle
+}
+
+func shuffleTracks(tracks []audio.Track) {
+	rand.Shuffle(len(tracks), func(i, j int) {
+		tracks[i], tracks[j] = tracks[j], tracks[i]
+	})
+}
+
+func playChannel(b *bot.Bot, e *handler.CommandEvent) (snowflake.ID, string) {
+	guildID := e.GuildID()
+	if guildID == nil {
+		return 0, "DMでは使えません。"
+	}
+	channelID, ok := userVoiceChannel(b, e, *guildID)
+	if !ok {
+		return 0, "先にVCに接続してください。"
+	}
+	if cur := reservedChannel(b, *guildID); cur != 0 && cur != channelID {
+		return 0, "ボットの接続しているVCに接続していないようです。"
+	}
+	return channelID, ""
+}
+
+func enqueueTracks(b *bot.Bot, guildID, userID, channelID snowflake.ID, tracks []audio.Track) error {
+	if err := validatePlayChannel(b, guildID, userID, channelID); err != nil {
+		return err
+	}
+	if !b.Players.GetOrCreate(guildID).Enqueue(channelID, tracks...) {
+		return errors.New("ボットの接続しているVCに接続していないようです。")
+	}
+	return nil
 }
 
 func handlePause(b *bot.Bot) handler.SlashCommandHandler {
@@ -508,9 +563,13 @@ func handleHelp(commandIDs map[snowflake.ID]map[string]snowflake.ID) handler.Sla
 			idsByName = commandIDs[*guildID]
 		}
 		for _, c := range reg {
-			mention := fmt.Sprintf("`/%s`", c.name)
+			commandPath := c.name
+			if c.name == "playset" {
+				commandPath += " list"
+			}
+			mention := fmt.Sprintf("`/%s`", commandPath)
 			if commandID, ok := idsByName[c.name]; ok {
-				mention = discord.SlashCommandMention(commandID, c.name)
+				mention = discord.SlashCommandMention(commandID, commandPath)
 			}
 			lines = append(lines, fmt.Sprintf("%s: %s", mention, c.description))
 		}
@@ -614,8 +673,9 @@ func currentChannel(b *bot.Bot, guildID snowflake.ID) snowflake.ID {
 
 func reply(e *handler.CommandEvent, content string) error {
 	return e.CreateMessage(discord.MessageCreate{
-		Content: content,
-		Flags:   discord.MessageFlagEphemeral,
+		Content:         content,
+		Flags:           discord.MessageFlagEphemeral,
+		AllowedMentions: noMentions,
 	})
 }
 

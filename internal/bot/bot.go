@@ -21,16 +21,18 @@ import (
 	"github.com/blueshapes/gomusic/internal/audio"
 	"github.com/blueshapes/gomusic/internal/config"
 	"github.com/blueshapes/gomusic/internal/player"
+	"github.com/blueshapes/gomusic/internal/playset"
 )
 
 // Bot owns the disgo client and every guild's voice connection.
 type Bot struct {
-	cfg     config.Config
-	Client  *bot.Client
-	Log     *slog.Logger
-	YtDlp   *audio.YtDlp
-	Cache   *audio.Cache
-	Players *player.Manager
+	cfg      config.Config
+	Client   *bot.Client
+	Log      *slog.Logger
+	YtDlp    *audio.YtDlp
+	Cache    *audio.Cache
+	Players  *player.Manager
+	Playsets *playset.Store
 
 	voiceOpsMu sync.Mutex
 	voiceOps   map[snowflake.ID]*guildVoiceOp
@@ -80,7 +82,11 @@ func New(cfg config.Config, log *slog.Logger) (*Bot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create client: %w", err)
 	}
-	b := &Bot{cfg: cfg, Client: client, Log: log, YtDlp: yt, Cache: audioCache, voiceOps: make(map[snowflake.ID]*guildVoiceOp)}
+	b := &Bot{
+		cfg: cfg, Client: client, Log: log, YtDlp: yt, Cache: audioCache,
+		Playsets: playset.New(filepath.Join("state", "playsets")),
+		voiceOps: make(map[snowflake.ID]*guildVoiceOp),
+	}
 	b.Players, err = player.NewManager(b, audioCache, log, filepath.Join("state", "volumes.json"))
 	if err != nil {
 		return nil, err

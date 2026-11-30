@@ -69,7 +69,8 @@ Musicord の設定を移すときは、`[discord]` の `token` と `guildId` を
 
 | コマンド | 説明 |
 | --- | --- |
-| `/play <query> [select]` (`/p`) | URL は曲・プレイリスト・配信をキューへ。文字検索は先頭の曲を追加し、`select:true` で最大5件から選択 |
+| `/play <query> [select] [shuffle]` (`/p`) | URL は曲・プレイリスト・配信をキューへ。URL の後に `shuffle` を付けるか `shuffle:true` を指定すると、追加する曲をシャッフル。文字検索は `select:true` で最大5件から選択 |
+| `/playset <操作>` (`/ps`) | 自分の再生リストの登録・編集・削除・再生・一覧 |
 | `/pause` | 一時停止／再開 |
 | `/skip` | 現在の曲をスキップ |
 | `/seek <位置>` | `90` / `1:30` / `1:02:03`（絶対指定のみ）|
@@ -84,6 +85,19 @@ Musicord の設定を移すときは、`[discord]` の `token` と `guildId` を
 最後の利用者が退出または別の VC に移動すると自動で切断します。次曲がなくても `/skip` は現在の音声を止めます。
 録音済みの曲の再生中は、次に待機している録音済みの曲をバックグラウンドで準備します。
 
+### マイ再生リスト
+
+| コマンド | 操作 |
+| --- | --- |
+| `/ps register name:<名前> url:<URL> [url2:<追加URL>] [shuffle:true]` | 自分の再生リストを登録。各 URL 欄には空白区切りで複数入力できます |
+| `/ps edit name:<名前> field:<name\|url\|shuffle> value:<新しい値>` | 名前、URL 一式、シャッフル設定を変更。シャッフル設定の値は `true` または `false` |
+| `/ps delete name:<名前>` | 再生リストの登録を削除 |
+| `/ps play name:<名前>` | URL を再取得し、今いるサーバーのキューに追加 |
+| `/ps list [page]` | 自分の登録と、最後に取得できた曲数を表示 |
+
+登録は Discord ユーザーごとに保存され、同じ Bot が参加するサーバー間で使えます。
+再生に使う曲は呼び出すたびに登録 URL から取得します。取得済みの曲一覧は参照用に保存します。
+
 ## Docker
 
 ```bash
@@ -94,8 +108,8 @@ $EDITOR data/config.toml          # token と guild_ids を書く
 docker compose up -d
 ```
 
-状態は `./data` に集約されます（`data/config.toml`、`data/cache/`、`data/state/volumes.json`）。
-保存した音量は VC から切断したり Bot を再起動したりしても引き継ぎます。
+状態は `./data` に集約されます（`data/config.toml`、`data/cache/`、`data/state/`）。
+保存した音量と再生リストは Bot の再起動後も引き継ぎます。
 Linux で uid が 1000 でない場合は `sudo chown -R 1000:1000 data` が必要です。
 
 手元でビルドしたイメージを使う場合は、タグを指定して起動します。

@@ -188,9 +188,10 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   <tbody>
     <tr>
       <td><code>/play</code> <code>/p</code></td>
-      <td><code>query</code>（必須）、<code>select</code>（任意）</td>
-      <td>URL は曲、プレイリスト、ライブ配信をキューへ。文字検索は先頭曲を追加。<code>select:true</code> で最大5件から実行者が選択できる</td>
+      <td><code>query</code>（必須）、<code>select</code>・<code>shuffle</code>（任意）</td>
+      <td>URL は曲、プレイリスト、ライブ配信をキューへ。URL の後に <code>shuffle</code> を付けるか <code>shuffle:true</code> で、今回追加する曲をシャッフル。文字検索では <code>select:true</code> で最大5件から選択</td>
     </tr>
+    <tr><td><code>/playset</code> <code>/ps</code></td><td><code>register</code> / <code>edit</code> / <code>delete</code> / <code>play</code> / <code>list</code></td><td>Discord ユーザーごとに、複数のサーバーから使える再生リストを管理</td></tr>
     <tr><td><code>/pause</code></td><td>—</td><td>一時停止／再開のトグル。位置は止まる</td></tr>
     <tr><td><code>/skip</code></td><td>—</td><td>現在の曲を打ち切り、次の曲へ</td></tr>
     <tr><td><code>/seek</code></td><td><code>position</code>（<code>90</code> / <code>1:30</code> / <code>1:02:03</code>）</td><td>録音済み音源で曲長内の絶対位置へ移動</td></tr>
@@ -212,12 +213,25 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   <thead><tr><th>状況</th><th>応答（ephemeral）</th></tr></thead>
   <tbody>
     <tr><td>実行者がVCに居ない</td><td>先にVCに接続してください。</td></tr>
-    <tr><td>ボットがどのVCにも居ない（<code>/play</code>・<code>/join</code> 以外）</td><td>現在、ボットはどのVCにも参加していません。</td></tr>
+    <tr><td>ボットがどのVCにも居ない（<code>/play</code>・<code>/playset play</code>・<code>/join</code> 以外）</td><td>現在、ボットはどのVCにも参加していません。</td></tr>
     <tr><td>実行者とボットが別のVC</td><td>ボットの接続しているVCに接続していないようです。</td></tr>
     <tr><td>DMで実行</td><td>DMでは使えません。</td></tr>
   </tbody>
 </table>
-<p class="muted"><code>/play</code> はボット未接続でも実行でき、そのまま実行者と同じVCへ自動接続する。</p>
+<p class="muted"><code>/play</code> と <code>/playset play</code> はボット未接続でも実行でき、そのまま実行者と同じVCへ自動接続する。</p>
+
+<h3>マイ再生リスト（<code>/playset</code>、<code>/ps</code>）</h3>
+<table>
+  <thead><tr><th>操作</th><th>引数</th><th>動作</th></tr></thead>
+  <tbody>
+    <tr><td><code>register</code></td><td><code>name</code>、<code>url</code>、任意の <code>url2</code>・<code>shuffle</code></td><td>登録する。各 URL 欄に空白区切りで複数入力できる</td></tr>
+    <tr><td><code>edit</code></td><td><code>name</code>、<code>field</code>、<code>value</code></td><td><code>field</code> に <code>name</code> / <code>url</code> / <code>shuffle</code> を指定。URL は一式を置き換える。シャッフル設定は <code>true</code> または <code>false</code></td></tr>
+    <tr><td><code>delete</code></td><td><code>name</code></td><td>本人の登録を削除</td></tr>
+    <tr><td><code>play</code></td><td><code>name</code></td><td>登録 URL をすべて取得し、今いるサーバーのキューにまとめて追加</td></tr>
+    <tr><td><code>list</code></td><td>任意の <code>page</code></td><td>本人の登録と、最後に取得できた曲数を表示</td></tr>
+  </tbody>
+</table>
+<p>登録は Discord ユーザー ID ごとに <code>state/playsets/</code> に保存する。呼び出すたびに URL から曲一覧を取得し直す。最後に取得できた曲一覧は参照用に保持する。</p>
 
 <h2 id="internals">内部仕様</h2>
 
@@ -360,7 +374,7 @@ $EDITOR data/config.toml             # token と guild_ids を書く
 docker compose up -d
 docker compose logs -f</code></pre>
 <p>
-  状態は全てホストの <code>./data</code> に入る（<code>data/config.toml</code>、<code>data/cache/</code>、<code>data/state/volumes.json</code>）。
+  状態は全てホストの <code>./data</code> に入る（<code>data/config.toml</code>、<code>data/cache/</code>、<code>data/state/</code>）。
   <code>WORKDIR</code> が <code>/app</code> なので、<code>config.toml</code> の相対パスも
   <code>cache_dir = "cache"</code> も自動的にこのディレクトリ配下に解決される（env 上書き不要）。
 </p>
@@ -378,7 +392,7 @@ docker compose logs -f</code></pre>
       EJS スクリプト同梱なので <strong>python 不要</strong>。<code>YTDLP_VERSION</code> でピン留め</td></tr>
     <tr><td>JS ランタイム</td><td>ベースイメージの node をそのまま使用（<code>--js-runtimes node</code> は既定の <code>extra_args</code> に設定済み）</td></tr>
     <tr><td>ffmpeg</td><td>apt（libopus 入り）。ogg 詰め替えと再エンコードに使用</td></tr>
-    <tr><td>永続化</td><td><code>./data:/app</code> の単一バインド。設定・キャッシュ・サーバーごとの音量をホストに保持する</td></tr>
+    <tr><td>永続化</td><td><code>./data:/app</code> の単一バインド。設定、キャッシュ、音量、ユーザー登録の再生リストをホストに保持する</td></tr>
     <tr><td>実行ユーザ</td><td><code>node</code>（uid 1000）。<code>/app</code> はイメージ側で chown 済み（バインド時はホスト側の所有者に従う）</td></tr>
     <tr><td>メモリ</td><td><code>mem_limit: 1536m</code>（yt-dlp + node のピークが約430MB、<code>concurrency=2</code> を見込む）</td></tr>
     <tr><td>停止</td><td><code>init: true</code> + <code>stop_grace_period: 20s</code>（SIGTERM で終了、yt-dlp/ffmpeg の孤児を回収）</td></tr>

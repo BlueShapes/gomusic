@@ -18,7 +18,7 @@ services:
       # everything the bot owns lives in one host directory:
       #   ./data/config.toml  ->  /app/config.toml
       #   ./data/cache/       ->  /app/cache
-      #   ./data/state/       ->  /app/state (guild volume settings)
+      #   ./data/state/       ->  /app/state (guild volumes and user playsets)
       # create it first on the host (a missing bind source is created as root):
       #   mkdir -p data
       - ./data:/app

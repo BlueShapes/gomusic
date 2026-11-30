@@ -2,15 +2,22 @@ package command
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/blueshapes/gomusic/internal/audio"
+	"github.com/blueshapes/gomusic/internal/bot"
 	"github.com/blueshapes/gomusic/internal/player"
+	"github.com/blueshapes/gomusic/internal/playset"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/handler"
 	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
 )
 
 func TestVolumeCommandHasAnOptionalPercent(t *testing.T) {
@@ -68,6 +75,123 @@ func TestMusicordSlashCommandsAreRegistered(t *testing.T) {
 		if !names[name] {
 			t.Errorf("legacy command missing: %s", name)
 		}
+	}
+}
+
+func TestPlaylistShuffleQuery(t *testing.T) {
+	const playlist = "https://www.youtube.com/playlist?list=example"
+	for _, tc := range []struct {
+		input   string
+		option  bool
+		query   string
+		shuffle bool
+	}{
+		{playlist, false, playlist, false},
+		{playlist, true, playlist, true},
+		{"  " + playlist + "  shuffle  ", false, playlist, true},
+		{playlist + "\tSHUFFLE", false, playlist, true},
+		{"dance shuffle", false, "dance shuffle", false},
+	} {
+		query, shuffle := parsePlayQuery(tc.input, tc.option)
+		if query != tc.query || shuffle != tc.shuffle {
+			t.Errorf("parsePlayQuery(%q, %t) = %q, %t; want %q, %t", tc.input, tc.option, query, shuffle, tc.query, tc.shuffle)
+		}
+	}
+}
+
+func TestPlayAliasesExposeTheShuffleOption(t *testing.T) {
+	found := map[string]bool{"play": false, "p": false}
+	for _, def := range Definitions() {
+		slash, ok := def.(discord.SlashCommandCreate)
+		if !ok {
+			continue
+		}
+		if _, ok := found[slash.Name]; !ok {
+			continue
+		}
+		for _, option := range slash.Options {
+			if boolean, ok := option.(discord.ApplicationCommandOptionBool); ok && boolean.Name == "shuffle" {
+				found[slash.Name] = !boolean.Required
+			}
+		}
+	}
+	for name, ok := range found {
+		if !ok {
+			t.Errorf("/%s must offer optional shuffle", name)
+		}
+	}
+}
+
+func TestPlaysetCommandsFollowTheUserAcrossGuilds(t *testing.T) {
+	const userID snowflake.ID = 200
+	const sources = `[{"name":"name","type":3,"value":"Radio"},{"name":"url","type":3,"value":"https://example.com/first"},{"name":"url2","type":3,"value":"https://example.com/second"},{"name":"shuffle","type":5,"value":true}]`
+	store := playset.New(filepath.Join(t.TempDir(), "playsets"))
+	mux := Register(&bot.Bot{Log: slog.Default(), Playsets: store}, nil)
+
+	if got := dispatchPlayset(t, mux, 101, userID, "playset", "register", sources); !strings.Contains(got, "登録しました") {
+		t.Fatalf("register response = %q", got)
+	}
+	set, err := store.Get(userID, "Radio")
+	if err != nil || !set.Shuffle || len(set.URLs) != 2 {
+		t.Fatalf("registered playset = %+v, error = %v", set, err)
+	}
+	err = store.SaveCache(userID, set.Name, set.URLs, []audio.Track{{ID: "one"}, {ID: "two"}}, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := dispatchPlayset(t, mux, 102, userID, "ps", "list", "[]"); !strings.Contains(got, "Radio") || !strings.Contains(got, "2 曲") {
+		t.Fatalf("owner's list in the other guild = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 102, userID+1, "ps", "list", "[]"); !strings.Contains(got, "まだ登録されていません") {
+		t.Fatalf("another user's list = %q", got)
+	}
+	rename := `[{"name":"name","type":3,"value":"Radio"},{"name":"field","type":3,"value":"name"},{"name":"value","type":3,"value":"Weekend"}]`
+	if got := dispatchPlayset(t, mux, 102, userID, "ps", "edit", rename); !strings.Contains(got, "更新しました") {
+		t.Fatalf("owner's rename = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 101, userID, "playset", "list", "[]"); !strings.Contains(got, "Weekend") || !strings.Contains(got, "2 曲") {
+		t.Fatalf("owner's list after rename = %q", got)
+	}
+	deleteOptions := `[{"name":"name","type":3,"value":"Weekend"}]`
+	if got := dispatchPlayset(t, mux, 102, userID+1, "ps", "delete", deleteOptions); !strings.Contains(got, "見つかりません") {
+		t.Fatalf("another user's delete = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 102, userID, "ps", "delete", deleteOptions); !strings.Contains(got, "削除しました") {
+		t.Fatalf("owner's delete = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 101, userID, "playset", "list", "[]"); !strings.Contains(got, "まだ登録されていません") {
+		t.Fatalf("owner's list after deletion = %q", got)
+	}
+}
+
+func dispatchPlayset(t *testing.T, mux *handler.Mux, guildID, userID snowflake.ID, command, subcommand, options string) string {
+	t.Helper()
+	interaction, err := discord.UnmarshalInteraction([]byte(fmt.Sprintf(
+		`{"type":2,"guild_id":%q,"member":{"user":{"id":%q}},"data":{"type":1,"name":%q,"options":[{"type":1,"name":%q,"options":%s}]}}`,
+		guildID.String(), userID.String(), command, subcommand, options,
+	)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	responses := make(chan *discord.InteractionResponse, 1)
+	mux.OnEvent(&events.InteractionCreate{
+		GenericEvent: events.NewGenericEvent(nil, 0, 0),
+		Interaction:  interaction,
+		Respond: func(kind discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			responses <- &discord.InteractionResponse{Type: kind, Data: data}
+			return nil
+		},
+	})
+	select {
+	case response := <-responses:
+		message, ok := response.Data.(discord.MessageCreate)
+		if response.Type != discord.InteractionResponseTypeCreateMessage || !ok || message.Flags != discord.MessageFlagEphemeral {
+			t.Fatalf("/%s %s should respond privately: %+v", command, subcommand, response)
+		}
+		return message.Content
+	case <-time.After(2 * time.Second):
+		t.Fatalf("/%s %s did not respond", command, subcommand)
+		return ""
 	}
 }
 
