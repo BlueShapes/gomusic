@@ -19,8 +19,6 @@ import (
 	"github.com/blueshapes/gomusic/internal/util"
 )
 
-const queuePageSize = 10
-
 // cmd is one slash command plus its aliases (the Kotlin bot registered aliases
 // as extra commands with the same handler).
 type cmd struct {
@@ -202,6 +200,7 @@ func Register(b *bot.Bot, commandIDs map[snowflake.ID]map[string]snowflake.ID) *
 		}
 	}
 	r.Component("/play/{token}", handlePlaySelect(b))
+	r.ButtonComponent("/queue/{owner}/{page}", handleQueuePage(b))
 	return r
 }
 
@@ -341,40 +340,6 @@ func handleNowPlaying(b *bot.Bot) handler.SlashCommandHandler {
 			embed.Fields = append(embed.Fields, discord.EmbedField{Name: "次の曲", Value: next.Title})
 		}
 		return e.CreateMessage(discord.MessageCreate{Embeds: []discord.Embed{embed}})
-	}
-}
-
-func handleQueue(b *bot.Bot) handler.SlashCommandHandler {
-	return func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
-		p, err := activePlayer(b, e)
-		if err != nil {
-			return activePlayerError(err)
-		}
-		items := p.Queue()
-		if len(items) == 0 {
-			return reply(e, "キューは空です。")
-		}
-
-		page, _ := data.OptInt("page")
-		if page < 1 {
-			page = 1
-		}
-		pages := (len(items) + queuePageSize - 1) / queuePageSize
-		if page > pages {
-			return reply(e, "ページ数が範囲外です。")
-		}
-
-		start := (page - 1) * queuePageSize
-		end := min(start+queuePageSize, len(items))
-		lines := make([]string, 0, end-start)
-		for i, t := range items[start:end] {
-			lines = append(lines, fmt.Sprintf("%d: %.80s", start+i+1, t.Title))
-		}
-
-		return e.CreateMessage(discord.MessageCreate{Embeds: []discord.Embed{{
-			Title:       fmt.Sprintf("キューリスト (%d ページ目)", page),
-			Description: strings.Join(lines, "\n"),
-		}}})
 	}
 }
 
@@ -557,22 +522,27 @@ func activePlayer(b *bot.Bot, e *handler.CommandEvent) (*player.Player, error) {
 	if guildID == nil {
 		return nil, replyError(e, "DMでは使えません。")
 	}
-	channelID, ok := userVoiceChannel(b, e, *guildID)
-	if !ok {
-		return nil, replyError(e, "先にVCに接続してください。")
-	}
-	p, ok := b.Players.Get(*guildID)
-	if !ok {
-		return nil, replyError(e, "現在、ボットはどのVCにも参加していません。")
-	}
-	playerChannel := reservedChannel(b, *guildID)
-	if playerChannel == 0 {
-		return nil, replyError(e, "現在、ボットはどのVCにも参加していません。")
-	}
-	if playerChannel != channelID {
-		return nil, replyError(e, "ボットの接続しているVCに接続していないようです。")
+	p, message := playerInVoice(b, *guildID, e.User().ID)
+	if message != "" {
+		return nil, replyError(e, message)
 	}
 	return p, nil
+}
+
+func playerInVoice(b *bot.Bot, guildID, userID snowflake.ID) (*player.Player, string) {
+	channelID, ok := cachedVoiceChannel(b, guildID, userID)
+	if !ok {
+		return nil, "先にVCに接続してください。"
+	}
+	p, ok := b.Players.Get(guildID)
+	playerChannel := reservedChannel(b, guildID)
+	if !ok || playerChannel == 0 {
+		return nil, "現在、ボットはどのVCにも参加していません。"
+	}
+	if playerChannel != channelID {
+		return nil, "ボットの接続しているVCに接続していないようです。"
+	}
+	return p, ""
 }
 
 func replyError(e *handler.CommandEvent, content string) error {

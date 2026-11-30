@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -55,6 +56,7 @@ type Player struct {
 	generation  uint64
 	trackCancel context.CancelFunc
 	provider    *trackSource
+	prefetch    *queuePrefetch
 	feed        *provider
 	feedConn    voice.Conn
 	volume      int
@@ -75,6 +77,17 @@ type playback struct {
 	ctx        context.Context
 }
 
+// queuePrefetch is the single background cache preparation allowed per player.
+// A canceled job remains here until it exits so queue churn cannot start
+// overlapping preparations for this player.
+type queuePrefetch struct {
+	track    audio.Track
+	ctx      context.Context
+	cancel   context.CancelFunc
+	done     bool
+	canceled bool
+}
+
 // Enqueue adds tracks and starts playback if nothing is playing. The first
 // track is prepared in the background so commands can answer immediately.
 func (p *Player) Enqueue(channelID snowflake.ID, tracks ...audio.Track) bool {
@@ -92,27 +105,95 @@ func (p *Player) Enqueue(channelID snowflake.ID, tracks ...audio.Track) bool {
 	}
 	p.queue = append(p.queue, tracks...)
 	next := p.reserveLocked()
-	prefetchCtx := p.lifetime
+	prefetch := p.reconcilePrefetchLocked()
 	p.mu.Unlock()
 
-	for i, track := range tracks {
-		if i >= 3 {
-			break
-		}
-		if !track.Live && !p.cache.Prepared(track) {
-			go p.prefetch(prefetchCtx, track)
-		}
-	}
+	p.startPrefetch(prefetch)
 	if next != nil {
 		go p.play(next)
 	}
 	return true
 }
 
-func (p *Player) prefetch(ctx context.Context, track audio.Track) {
-	if _, err := p.cache.Prepare(ctx, track); err != nil && ctx.Err() == nil {
-		p.log.Debug("prefetch failed", "id", track.ID, "err", err)
+// reconcilePrefetchLocked keeps one lookahead for an installed recorded track.
+// It returns new work for the caller to start after releasing mu. If the old
+// target is still preparing after becoming current, keep it alive so
+// OpenTrack can join it.
+func (p *Player) reconcilePrefetchLocked() *queuePrefetch {
+	job := p.prefetch
+	if p.destroyed {
+		if job != nil && !job.done {
+			job.cancel()
+		}
+		return nil
 	}
+
+	var target *audio.Track
+	if p.current != nil && p.provider == nil {
+		// This is the cold first track, or a promoted track being opened. Never
+		// prefetch ahead of it; preserve only work already targeting it.
+		if job != nil && !p.current.Live && sameTrack(job.track, *p.current) && !job.done {
+			return nil
+		}
+	} else if p.current != nil && p.provider != nil && !p.current.Live && len(p.queue) > 0 && !p.queue[0].Live {
+		candidate := p.queue[0]
+		target = &candidate
+	}
+
+	if job != nil {
+		if !job.done {
+			if target != nil && sameTrack(job.track, *target) && job.ctx.Err() == nil {
+				return nil
+			}
+			job.cancel()
+			// Hold the slot until this worker has actually returned.
+			return nil
+		}
+		if target != nil && sameTrack(job.track, *target) {
+			if !job.canceled {
+				// It completed (successfully or not) for the same queue head. Do
+				// not spin on failures; playback itself remains free to retry.
+				return nil
+			}
+		}
+		p.prefetch = nil
+	}
+	if target == nil || target.ID == "" {
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(p.lifetime)
+	job = &queuePrefetch{track: *target, ctx: ctx, cancel: cancel}
+	p.prefetch = job
+	return job
+}
+
+func (p *Player) startPrefetch(job *queuePrefetch) {
+	if job != nil {
+		go p.runPrefetch(job)
+	}
+}
+
+func sameTrack(a, b audio.Track) bool {
+	return a.ID == b.ID && a.Live == b.Live && strings.EqualFold(a.Source, b.Source)
+}
+
+func (p *Player) runPrefetch(job *queuePrefetch) {
+	if job.ctx.Err() == nil && !p.cache.Prepared(job.track) {
+		if _, err := p.cache.Prepare(job.ctx, job.track); err != nil && job.ctx.Err() == nil {
+			p.log.Debug("prefetch failed", "id", job.track.ID, "err", err)
+		}
+	}
+	p.mu.Lock()
+	job.canceled = job.ctx.Err() != nil
+	job.cancel()
+	job.done = true
+	var next *queuePrefetch
+	if p.prefetch == job {
+		next = p.reconcilePrefetchLocked()
+	}
+	p.mu.Unlock()
+	p.startPrefetch(next)
 }
 
 // reserveLocked removes exactly one next item and marks it current before any
@@ -212,7 +293,9 @@ func (p *Player) play(next *playback) {
 	source.SetVolume(p.volume)
 	source.SetPaused(p.paused)
 	feed.set(source)
+	prefetch := p.reconcilePrefetchLocked()
 	p.mu.Unlock()
+	p.startPrefetch(prefetch)
 
 	if oldSource != nil && oldSource != source {
 		oldSource.close()
@@ -265,10 +348,12 @@ func (p *Player) failed(next *playback, operation string, err error) {
 	p.log.Error("playback failed", "operation", operation, "id", next.track.ID, "err", err)
 	p.finishLocked(next.generation)
 	following := p.reserveLocked()
+	prefetch := p.reconcilePrefetchLocked()
 	channelID := p.channelID
 	generation := p.generation
 	p.mu.Unlock()
 
+	p.startPrefetch(prefetch)
 	if following != nil {
 		go p.play(following)
 	} else {
@@ -306,8 +391,10 @@ func (p *Player) onTrackEnd(generation uint64, finished audio.Track, source *tra
 	}
 	p.finishLocked(generation)
 	following := p.reserveLocked()
+	prefetch := p.reconcilePrefetchLocked()
 	feed := p.feed
 	p.mu.Unlock()
+	p.startPrefetch(prefetch)
 
 	if feed != nil {
 		feed.clear(source)
@@ -345,7 +432,9 @@ func (p *Player) Skip() bool {
 	feed := p.feed
 	p.finishLocked(generation)
 	following := p.reserveLocked()
+	prefetch := p.reconcilePrefetchLocked()
 	p.mu.Unlock()
+	p.startPrefetch(prefetch)
 
 	if source != nil {
 		if feed != nil {
@@ -368,6 +457,7 @@ func (p *Player) Stop() {
 	}
 	p.destroyed = true
 	p.cancelLife()
+	p.reconcilePrefetchLocked()
 	p.generation++
 	p.queue = nil
 	p.current = nil
@@ -432,17 +522,21 @@ func (p *Player) Queue() []audio.Track {
 // Shuffle randomises the upcoming queue.
 func (p *Player) Shuffle() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	rand.Shuffle(len(p.queue), func(i, j int) {
 		p.queue[i], p.queue[j] = p.queue[j], p.queue[i]
 	})
+	prefetch := p.reconcilePrefetchLocked()
+	p.mu.Unlock()
+	p.startPrefetch(prefetch)
 }
 
 // Clear drops the upcoming queue; the current track keeps playing.
 func (p *Player) Clear() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.queue = nil
+	prefetch := p.reconcilePrefetchLocked()
+	p.mu.Unlock()
+	p.startPrefetch(prefetch)
 }
 
 // Position is how far into the current track playback is.

@@ -196,7 +196,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
     <tr><td><code>/seek</code></td><td><code>position</code>（<code>90</code> / <code>1:30</code> / <code>1:02:03</code>）</td><td>録音済み音源で曲長内の絶対位置へ移動</td></tr>
     <tr><td><code>/volume</code></td><td><code>percent</code>（任意、0〜200）</td><td>省略すると現在値を表示。値を指定するとギルド単位で変更。100%は無変換</td></tr>
     <tr><td><code>/nowplaying</code> <code>/np</code></td><td>—</td><td>曲名・再生位置・投稿者・次の曲。ライブ配信は経過時間を表示</td></tr>
-    <tr><td><code>/queue</code> <code>/q</code></td><td><code>page</code>（任意, 1〜）</td><td>待機中キューを10件/ページで表示（現在の曲は含まない）</td></tr>
+    <tr><td><code>/queue</code> <code>/q</code></td><td><code>page</code>（任意, 1〜）</td><td>待機中の曲を10件ずつ表示。実行者が「前へ」「次へ」を押すと、最新のキューで同じメッセージを更新</td></tr>
     <tr><td><code>/shuffle</code></td><td>—</td><td>待機キューをシャッフル</td></tr>
     <tr><td><code>/clear</code></td><td>—</td><td>待機キューを空にする（現在の曲は鳴り続ける）</td></tr>
     <tr><td><code>/loop</code></td><td><code>type</code>: <code>off</code> / <code>queue</code></td><td><code>queue</code> は曲終了時に末尾へ再追加（単曲ループは無し）</td></tr>
@@ -257,8 +257,8 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
 <table>
   <thead><tr><th>契機</th><th>内容</th></tr></thead>
   <tbody>
-    <tr><td><code>/play</code> 直後（非同期）</td><td>その呼び出しで渡された<strong>先頭3曲</strong>を <code>go prefetch()</code>。キューの位置ではなく「呼び出し単位」である点に注意</td></tr>
-    <tr><td>曲の切り替え時</td><td>次の曲の準備をバックグラウンドで実行。未キャッシュの曲は準備中に無音になり、失敗した曲は飛ばして次へ進む</td></tr>
+    <tr><td>録音済みの曲の再生中</td><td>次に待機している録音済みの1曲をバックグラウンドで準備。曲が進むたびに先読み対象も進む</td></tr>
+    <tr><td>曲の切り替え時</td><td>先読みした曲のキャッシュを使い、準備中なら完了を待つ。再生準備が失敗した曲は飛ばして次へ進む</td></tr>
     <tr><td>シーク</td><td>キャッシュ済みの既存ファイルを読み直す</td></tr>
   </tbody>
 </table>
@@ -469,7 +469,7 @@ docker compose logs -f</code></pre>
   <thead><tr><th>項目</th><th>現状</th><th>補足</th></tr></thead>
   <tbody>
     <tr><td>長尺曲（1時間超）の開始待ち</td><td class="warn">DL完了まで再生しない</td><td>1時間物は約56MB、回線次第で数十秒待つ。ストリーミング開始は未実装</td></tr>
-    <tr><td>プリフェッチ範囲</td><td class="warn">呼び出し単位の先頭3曲</td><td>プレイリストの4曲目以降は曲間DL。単発 <code>/play</code> を並べると全曲プリフェッチされる（不揃い）</td></tr>
+    <tr><td>先読み範囲</td><td>次の録音済みの1曲</td><td>再生中の曲または次の曲がライブ配信の場合は先読みを行わない</td></tr>
     <tr><td>音量の永続化</td><td class="warn">メモリのみ</td><td>VC退出またはBotの再起動で100%に戻る</td></tr>
     <tr><td>相対シーク</td><td>非対応</td><td><code>+10</code> / <code>-10</code> は受け付けない</td></tr>
     <tr><td>単曲ループ</td><td>非対応</td><td><code>off</code> / <code>queue</code> のみ</td></tr>

@@ -17,12 +17,24 @@ import (
 )
 
 type testCache struct {
-	open func(context.Context, audio.Track) (audio.FrameReader, error)
+	open     func(context.Context, audio.Track) (audio.FrameReader, error)
+	prepared func(audio.Track) bool
+	prepare  func(context.Context, audio.Track) (string, error)
 }
 
-func (c testCache) Prepared(audio.Track) bool { return false }
+func (c testCache) Prepared(track audio.Track) bool {
+	if c.prepared != nil {
+		return c.prepared(track)
+	}
+	return false
+}
 
-func (c testCache) Prepare(context.Context, audio.Track) (string, error) { return "", nil }
+func (c testCache) Prepare(ctx context.Context, track audio.Track) (string, error) {
+	if c.prepare != nil {
+		return c.prepare(ctx, track)
+	}
+	return "", nil
+}
 
 func (c testCache) OpenTrack(ctx context.Context, track audio.Track) (audio.FrameReader, error) {
 	return c.open(ctx, track)
@@ -321,4 +333,195 @@ func TestPositionDoesNotWaitForLiveRead(t *testing.T) {
 		t.Fatal("Position blocked behind ReadPacket")
 	}
 	close(release)
+}
+
+func TestPrefetchStartsAfterPlaybackAndRollsForward(t *testing.T) {
+	firstOpenStarted := make(chan struct{})
+	allowFirstOpen := make(chan struct{})
+	prefetches := make(chan string, 4)
+	cache := testCache{
+		open: func(_ context.Context, track audio.Track) (audio.FrameReader, error) {
+			if track.ID == "first" {
+				close(firstOpenStarted)
+				<-allowFirstOpen
+			}
+			if track.ID == "first" || track.ID == "second" {
+				return &testReader{read: func() ([]byte, error) { return nil, io.EOF }}, nil
+			}
+			return &testReader{}, nil
+		},
+		prepare: func(_ context.Context, track audio.Track) (string, error) {
+			prefetches <- track.ID
+			return "cached", nil
+		},
+	}
+	player, _, conn := newTestPlayer(cache)
+	if !player.Enqueue(4, audio.Track{ID: "first"}) {
+		t.Fatal("Enqueue rejected the first track")
+	}
+	select {
+	case <-firstOpenStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first track preparation did not start")
+	}
+	select {
+	case id := <-prefetches:
+		t.Fatalf("prefetched %q before the first track was installed", id)
+	default:
+	}
+	close(allowFirstOpen)
+	waitForSource(t, player, "first")
+	if !player.Enqueue(4, audio.Track{ID: "second"}, audio.Track{ID: "third"}) {
+		t.Fatal("Enqueue rejected the lookahead tracks")
+	}
+	select {
+	case id := <-prefetches:
+		if id != "second" {
+			t.Fatalf("first prefetch = %q, want second", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("next queued track was not prefetched")
+	}
+	waitFor(t, func() bool {
+		player.mu.Lock()
+		defer player.mu.Unlock()
+		return player.prefetch != nil && player.prefetch.done
+	})
+	select {
+	case id := <-prefetches:
+		t.Fatalf("prefetched %q while second was still queued", id)
+	default:
+	}
+
+	if _, err := conn.getProvider().ProvideOpusFrame(); err != nil {
+		t.Fatalf("reading first track: %v", err)
+	}
+	waitForSource(t, player, "second")
+	select {
+	case id := <-prefetches:
+		if id != "third" {
+			t.Fatalf("rolling prefetch = %q, want third", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lookahead did not advance after the track transition")
+	}
+	if _, err := conn.getProvider().ProvideOpusFrame(); err != nil {
+		t.Fatalf("reading second track: %v", err)
+	}
+	waitForSource(t, player, "third")
+	player.Stop()
+}
+
+func TestPrefetchCancelsWhenQueueIsCleared(t *testing.T) {
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	cache := testCache{
+		open: func(context.Context, audio.Track) (audio.FrameReader, error) { return &testReader{}, nil },
+		prepare: func(ctx context.Context, _ audio.Track) (string, error) {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			return "", ctx.Err()
+		},
+	}
+	player, _, _ := newTestPlayer(cache)
+	if !player.Enqueue(4, audio.Track{ID: "current"}, audio.Track{ID: "queued"}) {
+		t.Fatal("Enqueue rejected the tracks")
+	}
+	waitForSource(t, player, "current")
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lookahead preparation did not start")
+	}
+	player.Clear()
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("clearing the queue did not cancel stale preparation")
+	}
+	player.Stop()
+}
+
+func TestPrefetchRetriesCandidateRequeuedDuringCancellation(t *testing.T) {
+	started := make(chan int, 2)
+	releaseFirst := make(chan struct{})
+	var calls atomic.Int32
+	cache := testCache{
+		open: func(context.Context, audio.Track) (audio.FrameReader, error) { return &testReader{}, nil },
+		prepare: func(_ context.Context, _ audio.Track) (string, error) {
+			call := int(calls.Add(1))
+			started <- call
+			if call == 1 {
+				<-releaseFirst
+			}
+			return "cached", nil
+		},
+	}
+	player, _, _ := newTestPlayer(cache)
+	if !player.Enqueue(4, audio.Track{ID: "current"}, audio.Track{ID: "candidate"}) {
+		t.Fatal("Enqueue rejected the tracks")
+	}
+	waitForSource(t, player, "current")
+	select {
+	case call := <-started:
+		if call != 1 {
+			t.Fatalf("first prefetch call = %d, want 1", call)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial lookahead preparation did not start")
+	}
+	player.Clear()
+	if !player.Enqueue(4, audio.Track{ID: "candidate"}) {
+		t.Fatal("Enqueue rejected the requeued candidate")
+	}
+	close(releaseFirst)
+	select {
+	case call := <-started:
+		if call != 2 {
+			t.Fatalf("requeued prefetch call = %d, want 2", call)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("requeued candidate was suppressed after stale work canceled")
+	}
+	waitFor(t, func() bool {
+		player.mu.Lock()
+		defer player.mu.Unlock()
+		return player.prefetch != nil && player.prefetch.done
+	})
+	player.Stop()
+}
+
+func TestPrefetchSkipsLiveCurrentAndNextTracks(t *testing.T) {
+	prefetches := make(chan string, 2)
+	cache := testCache{
+		open: func(context.Context, audio.Track) (audio.FrameReader, error) { return &testReader{}, nil },
+		prepare: func(_ context.Context, track audio.Track) (string, error) {
+			prefetches <- track.ID
+			return "cached", nil
+		},
+	}
+	player, _, _ := newTestPlayer(cache)
+	if !player.Enqueue(4, audio.Track{ID: "live-current", Live: true}, audio.Track{ID: "recording"}) {
+		t.Fatal("Enqueue rejected the tracks")
+	}
+	waitForSource(t, player, "live-current")
+	select {
+	case id := <-prefetches:
+		t.Fatalf("prefetched %q while a live track was current", id)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if !player.Skip() {
+		t.Fatal("Skip rejected the live track")
+	}
+	waitForSource(t, player, "recording")
+	if !player.Enqueue(4, audio.Track{ID: "live-next", Live: true}) {
+		t.Fatal("Enqueue rejected the live next track")
+	}
+	select {
+	case id := <-prefetches:
+		t.Fatalf("prefetched %q while a live track was next", id)
+	case <-time.After(30 * time.Millisecond):
+	}
+	player.Stop()
 }
