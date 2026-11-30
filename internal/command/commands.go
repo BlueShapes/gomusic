@@ -130,9 +130,13 @@ func registry() []cmd {
 		{
 			name:        "ping",
 			description: "疎通確認をします",
-			handler: func(*bot.Bot) handler.SlashCommandHandler {
+			handler: func(b *bot.Bot) handler.SlashCommandHandler {
 				return func(_ discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
-					return e.CreateMessage(discord.MessageCreate{Content: "pong"})
+					if err := e.CreateMessage(discord.MessageCreate{Content: "pong"}); err != nil {
+						return err
+					}
+					b.Log.Info("Discord ping command responded")
+					return nil
 				}
 			},
 		},
