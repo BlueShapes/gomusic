@@ -43,6 +43,7 @@ func (c testCache) OpenTrack(ctx context.Context, track audio.Track) (audio.Fram
 type testVoice struct {
 	conn  *testConn
 	joins atomic.Int64
+	join  func(context.Context, snowflake.ID) error
 }
 
 func (v *testVoice) Join(ctx context.Context, _ snowflake.ID, channel snowflake.ID) (voice.Conn, error) {
@@ -50,6 +51,11 @@ func (v *testVoice) Join(ctx context.Context, _ snowflake.ID, channel snowflake.
 		return nil, err
 	}
 	v.joins.Add(1)
+	if v.join != nil {
+		if err := v.join(ctx, channel); err != nil {
+			return nil, err
+		}
+	}
 	v.conn.setChannel(channel)
 	return v.conn, nil
 }
@@ -200,8 +206,8 @@ func TestSkipCancelsPreparationAndStartsNextTrack(t *testing.T) {
 		t.Fatal("next track preparation did not start")
 	}
 	waitForSource(t, player, "second")
-	if got := voiceClient.joins.Load(); got != 1 {
-		t.Fatalf("voice joins = %d, want only the second track to join", got)
+	if got := voiceClient.joins.Load(); got != 2 {
+		t.Fatalf("voice joins = %d, want a join attempt for each track", got)
 	}
 }
 
@@ -220,19 +226,28 @@ func TestPreparationFailureAdvancesFIFO(t *testing.T) {
 		track, ok := player.Current()
 		return ok && track.ID == "second" && conn.getProvider() != nil
 	})
-	if got := voiceClient.joins.Load(); got != 1 {
-		t.Fatalf("voice joins = %d, want 1", got)
+	if got := voiceClient.joins.Load(); got != 2 {
+		t.Fatalf("voice joins = %d, want a join attempt for each track", got)
 	}
 }
 
-func TestStopDuringPreparationPreventsVoiceJoin(t *testing.T) {
+func TestStopDuringPreparationAfterVoiceJoinDoesNotInstallProvider(t *testing.T) {
 	started := make(chan struct{})
-	cache := testCache{open: func(ctx context.Context, _ audio.Track) (audio.FrameReader, error) {
+	reader := &testReader{}
+	var voiceClient *testVoice
+	var conn *testConn
+	cache := testCache{open: func(ctx context.Context, track audio.Track) (audio.FrameReader, error) {
+		channel := conn.ChannelID()
+		if voiceClient.joins.Load() != 1 || channel == nil || *channel != 4 {
+			t.Errorf("track %q preparation began before voice connected: joins=%d channel=%v", track.ID, voiceClient.joins.Load(), channel)
+		}
 		close(started)
 		<-ctx.Done()
-		return &testReader{}, nil
+		return reader, nil
 	}}
-	player, voiceClient, _ := newTestPlayer(cache)
+	player, voice, connection := newTestPlayer(cache)
+	voiceClient = voice
+	conn = connection
 	if !player.Enqueue(4, audio.Track{ID: "first"}) {
 		t.Fatal("Enqueue rejected the track")
 	}
@@ -242,10 +257,71 @@ func TestStopDuringPreparationPreventsVoiceJoin(t *testing.T) {
 		t.Fatal("track preparation did not start")
 	}
 	player.Stop()
-	waitFor(t, func() bool { return player.Destroyed() })
-	time.Sleep(10 * time.Millisecond)
-	if got := voiceClient.joins.Load(); got != 0 {
-		t.Fatalf("voice joins = %d after Stop, want 0", got)
+	waitFor(t, reader.closed.Load)
+	if got := voiceClient.joins.Load(); got != 1 {
+		t.Fatalf("voice joins = %d, want 1 before first preparation", got)
+	}
+	if got := conn.getProvider(); got != nil {
+		t.Fatalf("stopped player installed a stale voice provider: %v", got)
+	}
+}
+
+func TestVoiceMoveDuringPreparationDoesNotInstallProvider(t *testing.T) {
+	reader := &testReader{}
+	var conn *testConn
+	cache := testCache{open: func(context.Context, audio.Track) (audio.FrameReader, error) {
+		conn.setChannel(5)
+		return reader, nil
+	}}
+	p, _, connection := newTestPlayer(cache)
+	conn = connection
+	t.Cleanup(p.Stop)
+	if !p.Enqueue(4, audio.Track{ID: "first"}) {
+		t.Fatal("Enqueue rejected the track")
+	}
+	waitFor(t, func() bool {
+		_, active := p.Current()
+		return reader.closed.Load() && !active
+	})
+	if conn.getProvider() != nil {
+		t.Fatal("player installed an audio provider in the wrong channel")
+	}
+}
+
+func TestFailedVoiceJoinSkipsTrackPreparationAndAdvancesFIFO(t *testing.T) {
+	firstJoin := make(chan struct{})
+	var opens atomic.Int64
+	cache := testCache{open: func(_ context.Context, track audio.Track) (audio.FrameReader, error) {
+		opens.Add(1)
+		return &testReader{}, nil
+	}}
+	player, voiceClient, conn := newTestPlayer(cache)
+	var attempts atomic.Int64
+	voiceClient.join = func(_ context.Context, _ snowflake.ID) error {
+		if attempts.Add(1) == 1 {
+			close(firstJoin)
+			return errors.New("voice unavailable")
+		}
+		return nil
+	}
+
+	if !player.Enqueue(4, audio.Track{ID: "first"}, audio.Track{ID: "second"}) {
+		t.Fatal("Enqueue rejected the tracks")
+	}
+	select {
+	case <-firstJoin:
+	case <-time.After(2 * time.Second):
+		t.Fatal("voice join was not attempted")
+	}
+	waitForSource(t, player, "second")
+	if got := opens.Load(); got != 1 {
+		t.Fatalf("track preparations = %d, want only the second track", got)
+	}
+	if got := voiceClient.joins.Load(); got != 2 {
+		t.Fatalf("voice joins = %d, want one attempt per track", got)
+	}
+	if conn.getProvider() == nil {
+		t.Fatal("second track was not installed after the failed join")
 	}
 }
 

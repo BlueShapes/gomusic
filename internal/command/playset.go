@@ -17,7 +17,8 @@ import (
 )
 
 const (
-	playsetPageSize = 10
+	playsetPageSize     = 10
+	playsetMessageLimit = 2000
 )
 
 func playsetOptions() []discord.ApplicationCommandOption {
@@ -57,6 +58,11 @@ func playsetOptions() []discord.ApplicationCommandOption {
 			Options:     []discord.ApplicationCommandOption{discord.ApplicationCommandOptionString{Name: "name", Description: "再生リスト名", Required: true, MaxLength: ptr(64)}},
 		},
 		discord.ApplicationCommandOptionSubCommand{
+			Name:        "query",
+			Description: "登録した再生リストの情報を表示します",
+			Options:     []discord.ApplicationCommandOption{discord.ApplicationCommandOptionString{Name: "name", Description: "再生リスト名", Required: true, MaxLength: ptr(64)}},
+		},
+		discord.ApplicationCommandOptionSubCommand{
 			Name:        "list",
 			Description: "登録した再生リストを表示します",
 			Options:     []discord.ApplicationCommandOption{discord.ApplicationCommandOptionInt{Name: "page", Description: "ページ番号", MinValue: ptr(1)}},
@@ -78,6 +84,8 @@ func handlePlayset(b *bot.Bot) handler.SlashCommandHandler {
 			return deletePlayset(b, data, e)
 		case "play":
 			return playPlayset(b, data, e)
+		case "query":
+			return queryPlayset(b, data, e)
 		case "list":
 			return listPlaysets(b, data, e)
 		default:
@@ -155,18 +163,14 @@ func listPlaysets(b *bot.Bot, data discord.SlashCommandInteractionData, e *handl
 	end := min(start+playsetPageSize, len(sets))
 	lines := make([]string, 0, end-start)
 	for _, set := range sets[start:end] {
-		shuffle := "OFF"
-		if set.Shuffle {
-			shuffle = "ON"
-		}
 		cache := "未取得"
 		if !set.CachedAt.IsZero() {
 			cache = fmt.Sprintf("%d 曲", set.CacheCount)
 		}
-		lines = append(lines, fmt.Sprintf("• %s — URL %d 件 / シャッフル %s / 保存済み %s", set.Name, len(set.URLs), shuffle, cache))
+		lines = append(lines, fmt.Sprintf("• %s — URL %d 件 / シャッフル %s / 保存済み %s", displayPlaysetName(set.Name), len(set.URLs), playsetShuffleLabel(set.Shuffle), cache))
 	}
 	content := fmt.Sprintf("登録済み再生リスト（%d / %d ページ）\n%s", page, pages, strings.Join(lines, "\n"))
-	return e.CreateMessage(discord.MessageCreate{Content: content, Flags: discord.MessageFlagEphemeral, AllowedMentions: noMentions})
+	return playsetReply(e, content)
 }
 
 func playPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
@@ -190,9 +194,9 @@ func playPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handle
 		index := sourceIndex(err)
 		b.Log.Error("resolve playset failed", "user_id", e.User().ID, "source_index", index)
 		if index > 0 {
-			return deferredReply(e, fmt.Sprintf("再生リストの%d件目のURLを取得できませんでした。キューは変更していません。", index))
+			return deferredPlaysetSourceReply(e, fmt.Sprintf("再生リストの%d件目のURLを取得できませんでした。キューは変更していません。", index), set.URLs)
 		}
-		return deferredReply(e, "再生リスト内の曲を取得できませんでした。キューは変更していません。")
+		return deferredPlaysetSourceReply(e, "再生リスト内の曲を取得できませんでした。キューは変更していません。", set.URLs)
 	}
 	cacheErr := b.Playsets.SaveCache(e.User().ID, set.Name, set.URLs, tracks, startedAt)
 	if cacheErr != nil {
@@ -202,13 +206,75 @@ func playPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handle
 		shuffleTracks(tracks)
 	}
 	if err := enqueueTracks(b, *e.GuildID(), e.User().ID, channelID, tracks); err != nil {
-		return deferredReply(e, err.Error())
+		return deferredPlaysetSourceReply(e, err.Error(), set.URLs)
 	}
 	messageText := fmt.Sprintf("再生リスト「%s」から %d 曲をキューに追加しました。", displayPlaysetName(set.Name), len(tracks))
 	if cacheErr != nil {
 		messageText += " 再生リストのキャッシュは更新できませんでした。"
 	}
-	return deferredReply(e, messageText)
+	return deferredPlaysetSourceReply(e, messageText, set.URLs)
+}
+
+func deferredPlaysetSourceReply(e *handler.CommandEvent, text string, urls []string) error {
+	response := playsetSourceMessage(text, urls)
+	_, err := e.UpdateInteractionResponse(discord.MessageUpdate{
+		Content:         &response.Content,
+		Files:           response.Files,
+		Flags:           ptr(discord.MessageFlagSuppressEmbeds),
+		AllowedMentions: response.AllowedMentions,
+	})
+	return err
+}
+
+func queryPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+	set, err := b.Playsets.Get(e.User().ID, data.String("name"))
+	if err != nil {
+		return reply(e, playsetError(err))
+	}
+	cache := "未取得"
+	if !set.CachedAt.IsZero() {
+		cache = fmt.Sprintf("%d 曲（<t:%d:f>）", len(set.Tracks), set.CachedAt.Unix())
+	}
+	text := fmt.Sprintf("再生リスト「%s」\nシャッフル %s\n最終取得 %s", displayPlaysetName(set.Name), playsetShuffleLabel(set.Shuffle), cache)
+	return e.CreateMessage(playsetSourceMessage(text, set.URLs))
+}
+
+func playsetShuffleLabel(shuffle bool) string {
+	if shuffle {
+		return "ON"
+	}
+	return "OFF"
+}
+
+// Use masked text links for stored sources. Retain links beyond the message
+// limit in an attachment to the same private response.
+func playsetSourceMessage(text string, urls []string) discord.MessageCreate {
+	const overflowNotice = "\n残りの登録元は添付の playset-links.md にあります。"
+	response := discord.MessageCreate{
+		Content:         text,
+		Flags:           discord.MessageFlagEphemeral | discord.MessageFlagSuppressEmbeds,
+		AllowedMentions: noMentions,
+	}
+	var overflow strings.Builder
+	escapeAngles := strings.NewReplacer("<", "%3C", ">", "%3E")
+	for i, sourceURL := range urls {
+		sourceURL = escapeAngles.Replace(sourceURL)
+		link := fmt.Sprintf("[登録元 %d](%s)", i+1, sourceURL)
+		if strings.ContainsAny(sourceURL, "()\\") {
+			// Angle-bracket autolinks keep parentheses in signed URLs intact.
+			link = fmt.Sprintf("登録元 %d <%s>", i+1, sourceURL)
+		}
+		if overflow.Len() == 0 && len(response.Content)+len(link)+1+len(overflowNotice) <= playsetMessageLimit {
+			response.Content += "\n" + link
+		} else {
+			overflow.WriteString(link + "\n")
+		}
+	}
+	if overflow.Len() > 0 {
+		response.Content += overflowNotice
+		response.Files = []*discord.File{discord.NewFile("playset-links.md", "再生リストの登録元", strings.NewReader(overflow.String()))}
+	}
+	return response
 }
 
 func playsetURLs(values ...string) ([]string, error) {
@@ -255,13 +321,16 @@ func playsetError(err error) string {
 func playsetReply(e *handler.CommandEvent, content string) error {
 	return e.CreateMessage(discord.MessageCreate{
 		Content:         content,
-		Flags:           discord.MessageFlagEphemeral,
+		Flags:           discord.MessageFlagEphemeral | discord.MessageFlagSuppressEmbeds,
 		AllowedMentions: noMentions,
 	})
 }
 
 func displayPlaysetName(name string) string {
-	return strings.NewReplacer("\r", " ", "\n", " ").Replace(strings.TrimSpace(name))
+	return strings.NewReplacer(
+		"\r", " ", "\n", " ", "\\", "\\\\", "[", "\\[", "]", "\\]", "(", "\\(", ")", "\\)",
+		"*", "\\*", "_", "\\_", "~", "\\~", "`", "\\`", "|", "\\|", "<", "\\<", ">", "\\>",
+	).Replace(strings.TrimSpace(name))
 }
 
 type playsetResolveError struct {

@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"errors"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,7 +21,7 @@ func TestPlaysetDefinitionsIncludeEveryOperationAndShuffle(t *testing.T) {
 		}
 		subcommands[subcommand.Name] = subcommand
 	}
-	for _, name := range []string{"register", "edit", "delete", "play", "list"} {
+	for _, name := range []string{"register", "edit", "delete", "play", "query", "list"} {
 		if _, ok := subcommands[name]; !ok {
 			t.Errorf("missing /playset %s subcommand", name)
 		}
@@ -40,6 +41,28 @@ func TestPlaysetDefinitionsIncludeEveryOperationAndShuffle(t *testing.T) {
 	}
 	if !foundShuffle {
 		t.Fatal("register subcommand is missing the shuffle option")
+	}
+}
+
+func TestPlaysetSourceMessageKeepsLinksWithNoPreview(t *testing.T) {
+	longURL := "https://example.com/" + strings.Repeat("a", playsetMessageLimit)
+	msg := playsetSourceMessage("再生リスト", []string{
+		"https://example.com/a(b)?x=1&y=2",
+		longURL,
+		"https://example.com/third",
+	})
+	if !strings.Contains(msg.Content, "登録元 1 <https://example.com/a(b)?x=1&y=2>") || len(msg.Content) > playsetMessageLimit {
+		t.Fatalf("message has an invalid text link or exceeds Discord's limit: %q", msg.Content)
+	}
+	if msg.Flags != discord.MessageFlagEphemeral|discord.MessageFlagSuppressEmbeds || len(msg.Embeds) != 0 {
+		t.Fatalf("link reply flags = %v, embeds = %v", msg.Flags, msg.Embeds)
+	}
+	if len(msg.Files) != 1 {
+		t.Fatalf("overflow attachments = %d, want 1", len(msg.Files))
+	}
+	body, err := io.ReadAll(msg.Files[0].Reader)
+	if err != nil || !strings.Contains(string(body), "[登録元 2]("+longURL+")") || !strings.Contains(string(body), "[登録元 3](https://example.com/third)") {
+		t.Fatalf("overflow links were not retained, error = %v", err)
 	}
 }
 

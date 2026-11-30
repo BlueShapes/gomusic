@@ -223,6 +223,22 @@ func (p *Player) reserveLocked() *playback {
 }
 
 func (p *Player) play(next *playback) {
+	if next.ctx.Err() != nil {
+		return
+	}
+	conn, err := p.voice.Join(next.ctx, p.guildID, next.channelID)
+	if err != nil {
+		p.failed(next, "join voice channel", err)
+		return
+	}
+	if !inVoiceChannel(conn, next.channelID) {
+		p.failed(next, "join voice channel", errors.New("voice connection is not in the requested channel"))
+		return
+	}
+	if next.ctx.Err() != nil || !p.isCurrent(next.generation) {
+		return
+	}
+
 	reader, err := p.cache.OpenTrack(next.ctx, next.track)
 	if err != nil {
 		p.failed(next, "prepare track", err)
@@ -232,24 +248,9 @@ func (p *Player) play(next *playback) {
 		closeReader(reader)
 		return
 	}
-
-	conn, err := p.voice.Join(next.ctx, p.guildID, next.channelID)
-	if err != nil {
+	if !inVoiceChannel(conn, next.channelID) {
 		closeReader(reader)
-		p.failed(next, "join voice channel", err)
-		return
-	}
-	var connectedChannel *snowflake.ID
-	if conn != nil {
-		connectedChannel = conn.ChannelID()
-	}
-	if connectedChannel == nil || *connectedChannel != next.channelID {
-		closeReader(reader)
-		p.failed(next, "join voice channel", errors.New("voice connection is not in the requested channel"))
-		return
-	}
-	if next.ctx.Err() != nil || !p.isCurrent(next.generation) {
-		closeReader(reader)
+		p.failed(next, "prepare track", errors.New("voice connection moved during preparation"))
 		return
 	}
 
@@ -303,6 +304,14 @@ func (p *Player) play(next *playback) {
 		oldSource.close()
 	}
 	p.log.Info("now playing", "id", next.track.ID, "title", next.track.Title, "duration", next.track.Duration)
+}
+
+func inVoiceChannel(conn voice.Conn, expected snowflake.ID) bool {
+	if conn == nil {
+		return false
+	}
+	channel := conn.ChannelID()
+	return channel != nil && *channel == expected
 }
 
 func sameConnection(a, b voice.Conn) bool {

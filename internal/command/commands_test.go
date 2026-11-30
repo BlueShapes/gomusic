@@ -142,6 +142,19 @@ func TestPlaysetCommandsFollowTheUserAcrossGuilds(t *testing.T) {
 	if got := dispatchPlayset(t, mux, 102, userID, "ps", "list", "[]"); !strings.Contains(got, "Radio") || !strings.Contains(got, "2 曲") {
 		t.Fatalf("owner's list in the other guild = %q", got)
 	}
+	const query = `[{"name":"name","type":3,"value":"Radio"}]`
+	details := dispatchPlaysetMessage(t, mux, 102, userID, "ps", "query", query)
+	for _, text := range []string{"Radio", "シャッフル ON", "2 曲", "[登録元 1](https://example.com/first)", "[登録元 2](https://example.com/second)"} {
+		if !strings.Contains(details.Content, text) {
+			t.Errorf("query response is missing %q: %q", text, details.Content)
+		}
+	}
+	if details.Flags&discord.MessageFlagSuppressEmbeds == 0 || len(details.Embeds) != 0 {
+		t.Fatalf("query should suppress link previews: %+v", details)
+	}
+	if got := dispatchPlayset(t, mux, 102, userID+1, "playset", "query", query); !strings.Contains(got, "見つかりません") {
+		t.Fatalf("another user's query = %q", got)
+	}
 	if got := dispatchPlayset(t, mux, 102, userID+1, "ps", "list", "[]"); !strings.Contains(got, "まだ登録されていません") {
 		t.Fatalf("another user's list = %q", got)
 	}
@@ -166,6 +179,11 @@ func TestPlaysetCommandsFollowTheUserAcrossGuilds(t *testing.T) {
 
 func dispatchPlayset(t *testing.T, mux *handler.Mux, guildID, userID snowflake.ID, command, subcommand, options string) string {
 	t.Helper()
+	return dispatchPlaysetMessage(t, mux, guildID, userID, command, subcommand, options).Content
+}
+
+func dispatchPlaysetMessage(t *testing.T, mux *handler.Mux, guildID, userID snowflake.ID, command, subcommand, options string) discord.MessageCreate {
+	t.Helper()
 	interaction, err := discord.UnmarshalInteraction([]byte(fmt.Sprintf(
 		`{"type":2,"guild_id":%q,"member":{"user":{"id":%q}},"data":{"type":1,"name":%q,"options":[{"type":1,"name":%q,"options":%s}]}}`,
 		guildID.String(), userID.String(), command, subcommand, options,
@@ -185,13 +203,13 @@ func dispatchPlayset(t *testing.T, mux *handler.Mux, guildID, userID snowflake.I
 	select {
 	case response := <-responses:
 		message, ok := response.Data.(discord.MessageCreate)
-		if response.Type != discord.InteractionResponseTypeCreateMessage || !ok || message.Flags != discord.MessageFlagEphemeral {
+		if response.Type != discord.InteractionResponseTypeCreateMessage || !ok || message.Flags&discord.MessageFlagEphemeral == 0 {
 			t.Fatalf("/%s %s should respond privately: %+v", command, subcommand, response)
 		}
-		return message.Content
+		return message
 	case <-time.After(2 * time.Second):
 		t.Fatalf("/%s %s did not respond", command, subcommand)
-		return ""
+		return discord.MessageCreate{}
 	}
 }
 

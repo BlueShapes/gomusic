@@ -27,7 +27,7 @@ func TestQueueButtonsUpdateTheOriginalMessage(t *testing.T) {
 	const guildID, owner snowflake.ID = 100, 200
 	channel := snowflake.ID(300)
 	log := slog.Default()
-	players, err := player.NewManager(nil, waitingQueueSource{}, log, filepath.Join(t.TempDir(), "volumes.json"))
+	players, err := player.NewManager(waitingQueueVoice{}, nil, log, filepath.Join(t.TempDir(), "volumes.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,11 +122,9 @@ func clickQueueButton(t *testing.T, mux *handler.Mux, guildID, userID snowflake.
 	}
 }
 
-type waitingQueueSource struct {
-	player.PlaybackSource
-}
+type waitingQueueVoice struct{}
 
-func (waitingQueueSource) OpenTrack(ctx context.Context, _ audio.Track) (audio.FrameReader, error) {
+func (waitingQueueVoice) Join(ctx context.Context, _, _ snowflake.ID) (voice.Conn, error) {
 	<-ctx.Done()
 	return nil, ctx.Err()
 }
