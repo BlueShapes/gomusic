@@ -47,7 +47,7 @@ guild_ids = []                   # コマンドを登録するギルドID
 [yt_dlp]
 bin = "yt-dlp"
 cookies = ""                     # 任意: cookies.txt
-max_playlist = 100               # プレイリスト展開の上限（負値で無制限）
+max_playlist = -1                # プレイリスト展開の上限（負値で無制限）
 extra_args = ["--no-js-runtimes", "--js-runtimes", "node"]
 
 [audio]
@@ -63,6 +63,8 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数
 Musicord の設定を移すときは、`[discord]` の `token` と `guildId` をそのまま使えます。
 `guild_ids` が併記されていれば、そちらを優先します。`[lavalink]` の設定は読み飛ばします。
 
+プレイリスト展開は既定で無制限です。既存の設定で `max_playlist = 100` などの上限を明示している場合は、その値が適用されます。
+
 ## コマンド
 
 | コマンド | 説明 |
@@ -71,7 +73,7 @@ Musicord の設定を移すときは、`[discord]` の `token` と `guildId` を
 | `/pause` | 一時停止／再開 |
 | `/skip` | 現在の曲をスキップ |
 | `/seek <位置>` | `90` / `1:30` / `1:02:03`（絶対指定のみ）|
-| `/volume <0-200>` | ギルド単位の音量。100% は無変換 |
+| `/volume [percent]` | 省略すると現在の音量を表示。0〜200 を指定すると変更。100% は無変換 |
 | `/nowplaying` (`/np`) | 曲名・再生位置・投稿者・次の曲。ライブ配信は経過時間を表示 |
 | `/queue [page]` (`/q`) | キューを 10 件/ページで表示 |
 | `/shuffle` `/clear` `/loop <off\|queue>` | キューの操作 |

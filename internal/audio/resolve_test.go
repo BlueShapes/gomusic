@@ -2,8 +2,22 @@ package audio
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
+
+func TestUnlimitedPlaylistDoesNotPassPlaylistEnd(t *testing.T) {
+	args := []string{"-J", "--flat-playlist", "--", "https://example.com/playlist"}
+	downloader := YtDlp{MaxPlaylist: -1}
+	if got := downloader.args(args...); !slices.Equal(got, args) {
+		t.Fatalf("unlimited playlist arguments = %v", got)
+	}
+	downloader.MaxPlaylist = 800
+	want := append([]string{"--playlist-end", "800"}, args...)
+	if got := downloader.args(args...); !slices.Equal(got, want) {
+		t.Fatalf("configured playlist arguments = %v, want %v", got, want)
+	}
+}
 
 func TestTrackFromYtDlpMetadata(t *testing.T) {
 	const metadata = `{

@@ -55,7 +55,7 @@
 
 <h1>gomusic <span class="muted">/ musicord のGo移植</span></h1>
 <p class="sub">
-  最終更新: 2026-11-30 ・ 対象: <code>github.com/blueshapes/gomusic</code>
+  最終更新: 2026-12-01 ・ 対象: <code>github.com/blueshapes/gomusic</code>
 </p>
 
 <nav>
@@ -140,7 +140,7 @@ guild_ids = []                   # コマンドを登録するギルドID（必�
 [yt_dlp]
 bin = "yt-dlp"                   # 実行ファイル名 or パス
 cookies = ""                     # 任意: cookies.txt（年齢制限/ボット判定対策）
-max_playlist = 100               # プレイリスト展開の上限。負値で無制限
+max_playlist = -1                # プレイリスト展開の上限。負値で無制限
 extra_args = ["--no-js-runtimes", "--js-runtimes", "node"]
 
 [audio]
@@ -155,7 +155,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
     <tr><td><code>discord.token</code></td><td>—</td><td>未設定（<code>"token is here"</code>）だと起動を拒否する</td></tr>
     <tr><td><code>discord.guild_ids</code></td><td>—</td><td>空だと起動を拒否する。グローバルコマンドではなくギルドコマンドとして登録</td></tr>
     <tr><td><code>yt_dlp.cookies</code></td><td><code>""</code></td><td>指定時のみ <code>--cookies</code> を付与</td></tr>
-    <tr><td><code>yt_dlp.max_playlist</code></td><td><code>100</code></td><td><code>--playlist-end</code> として渡す。上限を超える分は<strong>取得すらしない</strong>（解決は約4ms/件）</td></tr>
+    <tr><td><code>yt_dlp.max_playlist</code></td><td><code>-1</code></td><td>既定は無制限。正の値を明示した場合は <code>--playlist-end</code> として渡す</td></tr>
     <tr><td><code>yt_dlp.extra_args</code></td><td><code>--no-js-runtimes --js-runtimes node</code></td><td>全 yt-dlp 呼び出しに前置される。順序が重要（先に <code>--no-js-runtimes</code>）</td></tr>
     <tr><td><code>audio.max_cache_mb</code></td><td><code>4096</code></td><td><code>.ogg</code> の合計サイズが超えたら mtime の古い順に削除（0以下で無効）</td></tr>
     <tr><td><code>audio.concurrency</code></td><td><code>2</code></td><td>セマフォ本数。3本目以降は待機</td></tr>
@@ -194,7 +194,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
     <tr><td><code>/pause</code></td><td>—</td><td>一時停止／再開のトグル。位置は止まる</td></tr>
     <tr><td><code>/skip</code></td><td>—</td><td>現在の曲を打ち切り、次の曲へ</td></tr>
     <tr><td><code>/seek</code></td><td><code>position</code>（<code>90</code> / <code>1:30</code> / <code>1:02:03</code>）</td><td>録音済み音源で曲長内の絶対位置へ移動</td></tr>
-    <tr><td><code>/volume</code></td><td><code>percent</code>（0〜200）</td><td>ギルド単位の音量。100%は無変換、それ以外は1フレームごとにデコード→ゲイン→エンコード</td></tr>
+    <tr><td><code>/volume</code></td><td><code>percent</code>（任意、0〜200）</td><td>省略すると現在値を表示。値を指定するとギルド単位で変更。100%は無変換</td></tr>
     <tr><td><code>/nowplaying</code> <code>/np</code></td><td>—</td><td>曲名・再生位置・投稿者・次の曲。ライブ配信は経過時間を表示</td></tr>
     <tr><td><code>/queue</code> <code>/q</code></td><td><code>page</code>（任意, 1〜）</td><td>待機中キューを10件/ページで表示（現在の曲は含まない）</td></tr>
     <tr><td><code>/shuffle</code></td><td>—</td><td>待機キューをシャッフル</td></tr>
@@ -225,14 +225,15 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
 <table>
   <thead><tr><th>入力</th><th>コマンド</th><th>実測</th></tr></thead>
   <tbody>
-    <tr><td>検索語</td><td><code>yt-dlp -J --flat-playlist --no-warnings --playlist-end N "ytsearchN:query"</code></td><td>5件で約1.8s、100件で約2.5s</td></tr>
+    <tr><td>検索語</td><td><code>yt-dlp -J --flat-playlist --no-warnings -- "ytsearchN:query"</code></td><td>5件で約1.8s、100件で約2.5s</td></tr>
     <tr><td>URL（動画/プレイリスト）</td><td><code>yt-dlp -J --flat-playlist --no-warnings -- URL</code></td><td>プレイリスト123件で約2.6s</td></tr>
   </tbody>
 </table>
 <p class="muted">
   <code>--flat-playlist</code> を使うのは、完全展開が約5倍遅いため（5件で8.6s vs 1.8s）。
   取得できる場合はメタデータの <code>live_status</code> または <code>is_live</code> を使ってライブを判別する。
-  動画とリストを含むURLも、抽出結果がプレイリストなら上限まで展開する。
+  動画とリストを含むURLも、抽出結果がプレイリストなら全件を展開する。
+  <code>max_playlist</code> に正の値を指定した場合は、その件数で打ち切る。
 </p>
 
 <h3>2. キャッシュ生成（<code>audio.Cache.Prepare</code>）</h3>

@@ -106,9 +106,9 @@ func registry() []cmd {
 		},
 		{
 			name:        "volume",
-			description: "音量を変更します",
+			description: "現在の音量を表示または変更します",
 			options: []discord.ApplicationCommandOption{
-				discord.ApplicationCommandOptionInt{Name: "percent", Description: "音量 (%) 0-200", Required: true, MinValue: ptr(0), MaxValue: ptr(200)},
+				discord.ApplicationCommandOptionInt{Name: "percent", Description: "音量 (%) 0-200。省略すると現在値を表示", MinValue: ptr(0), MaxValue: ptr(200)},
 			},
 			handler: handleVolume,
 		},
@@ -454,9 +454,16 @@ func handleVolume(b *bot.Bot) handler.SlashCommandHandler {
 		if err != nil {
 			return activePlayerError(err)
 		}
-		p.SetVolume(data.Int("percent"))
-		return e.CreateMessage(discord.MessageCreate{Content: fmt.Sprintf("音量を %d%% にしました。", p.Volume())})
+		return e.CreateMessage(discord.MessageCreate{Content: volumeResponse(p, data)})
 	}
+}
+
+func volumeResponse(p *player.Player, data discord.SlashCommandInteractionData) string {
+	if percent, provided := data.OptInt("percent"); provided {
+		p.SetVolume(percent)
+		return fmt.Sprintf("音量を %d%% にしました。", p.Volume())
+	}
+	return fmt.Sprintf("現在の音量は %d%% です。", p.Volume())
 }
 
 func handleJoin(b *bot.Bot) handler.SlashCommandHandler {

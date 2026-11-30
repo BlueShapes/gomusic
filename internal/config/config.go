@@ -32,7 +32,7 @@ type YtDlp struct {
 	Cookies string `toml:"cookies"`
 	// MaxPlaylist caps how many entries a playlist URL expands to. It is passed
 	// as --playlist-end, so entries beyond it are never fetched (resolve costs
-	// ~4ms per entry). Absent/0 means the default; a negative value means no cap.
+	// ~4ms per entry). An absent, zero, or negative value means no cap.
 	MaxPlaylist int `toml:"max_playlist"`
 	// ExtraArgs are appended to every yt-dlp call.
 	// NOTE: node is not enabled by default in yt-dlp, so --no-js-runtimes must
@@ -59,7 +59,7 @@ func Default() Config {
 		},
 		YtDlp: YtDlp{
 			Bin:         "yt-dlp",
-			MaxPlaylist: 100,
+			MaxPlaylist: -1,
 			ExtraArgs:   []string{"--no-js-runtimes", "--js-runtimes", "node"},
 		},
 		Audio: Audio{
