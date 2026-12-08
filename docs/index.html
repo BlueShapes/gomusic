@@ -40,6 +40,7 @@
   }
   nav a { color: var(--accent); text-decoration: none; margin-right: 14px; white-space: nowrap; }
   nav a:hover { text-decoration: underline; }
+  .section-link { color: var(--accent); }
   .ok { color: var(--ok); } .warn { color: var(--warn); } .muted { color: var(--muted); }
   .tag {
     display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px;
@@ -48,6 +49,9 @@
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 18px; }
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
   @media (max-width: 760px) { .grid2 { grid-template-columns: 1fr; } }
+  @media (max-width: 600px) {
+    .wrapping-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; }
+  }
 </style>
 </head>
 <body>
@@ -167,7 +171,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   ファイルの値を<strong>env が上書き</strong>する（未設定の項目は config.toml のまま）。
   コンテナでは config.toml を書き換えずに env で差し替えられる。数値系に不正な値があると起動時にエラーになる。
 </p>
-<table>
+<table class="wrapping-table">
   <thead><tr><th>環境変数</th><th>上書きする設定</th><th>例</th></tr></thead>
   <tbody>
     <tr><td><code>DISCORD_TOKEN</code></td><td><code>discord.token</code></td><td>秘密をファイルに置かずに済む</td></tr>
@@ -191,7 +195,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
       <td><code>query</code>（必須）、<code>select</code>・<code>shuffle</code>（任意）</td>
       <td>URL は曲、プレイリスト、ライブ配信をキューへ。URL の後に <code>shuffle</code> を付けるか <code>shuffle:true</code> で、今回追加する曲をシャッフル。文字検索では <code>select:true</code> で最大5件から選択</td>
     </tr>
-    <tr><td><code>/playset</code> <code>/ps</code></td><td><code>register</code> / <code>edit</code> / <code>add</code> / <code>remove</code> / <code>delete</code> / <code>play</code> / <code>query</code> / <code>list</code></td><td>Discord ユーザーごとに、複数のサーバーから使える再生リストを管理</td></tr>
+    <tr><td><code>/playset</code> <code>/ps</code></td><td>サブコマンド</td><td><a class="section-link" href="#playset">マイ再生リスト</a>の登録、編集、再生</td></tr>
     <tr><td><code>/pause</code></td><td>—</td><td>一時停止／再開のトグル。位置は止まる</td></tr>
     <tr><td><code>/skip</code></td><td>—</td><td>現在の曲を打ち切り、次の曲へ</td></tr>
     <tr><td><code>/seek</code></td><td><code>position</code>（<code>90</code> / <code>1:30</code> / <code>1:02:03</code>）</td><td>録音済み音源で曲長内の絶対位置へ移動</td></tr>
@@ -220,22 +224,23 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
 </table>
 <p class="muted"><code>/play</code> と <code>/playset play</code> はボット未接続でも実行できる。再生する曲が決まると実行者と同じ VC に接続し、音源を準備する。</p>
 
-<h3>マイ再生リスト（<code>/playset</code>、<code>/ps</code>）</h3>
+<h3 id="playset">マイ再生リスト</h3>
+<p><code>/playset</code> と <code>/ps</code> は同じコマンド。<code>list</code> 以外では <code>name</code> に再生リスト名を指定する。</p>
 <table>
-  <thead><tr><th>操作</th><th>引数</th><th>動作</th></tr></thead>
+  <thead><tr><th scope="col">操作</th><th scope="col">入力と動作</th></tr></thead>
   <tbody>
-    <tr><td><code>register</code></td><td><code>name</code>、<code>url</code>、任意の <code>url2</code>・<code>shuffle</code></td><td>登録する。各 URL 欄に空白区切りで複数入力できる</td></tr>
-    <tr><td><code>edit</code></td><td><code>name</code>、<code>field</code>、<code>value</code></td><td><code>field</code> に <code>name</code> / <code>url</code> / <code>shuffle</code> を指定。URL は一式を置き換える。シャッフル設定は <code>true</code> または <code>false</code></td></tr>
-    <tr><td><code>add</code></td><td><code>name</code>、<code>url</code></td><td>曲や再生リストの URL を1件追加し、追加順の番号を割り振る</td></tr>
-    <tr><td><code>remove</code></td><td><code>name</code>、<code>target</code></td><td>番号または登録時の URL を指定して1件取り除く。同じ URL が複数あるときは番号で指定する</td></tr>
-    <tr><td><code>delete</code></td><td><code>name</code></td><td>本人の登録を削除</td></tr>
-    <tr><td><code>play</code></td><td><code>name</code></td><td>登録 URL をすべて取得し、今いるサーバーのキューにまとめて追加。登録元はプレビューなしのテキストリンクで表示</td></tr>
-    <tr><td><code>query</code></td><td><code>name</code></td><td>登録元の番号とテキストリンク、シャッフル設定、最後に取得した日時と曲数を表示</td></tr>
-    <tr><td><code>list</code></td><td>任意の <code>page</code></td><td>本人の登録と、最後に取得できた曲数を表示</td></tr>
+    <tr><td><code>register</code></td><td><code>url</code> に曲や再生リストの URL を入力する。<code>url2</code> と <code>shuffle</code> は任意。各 URL 欄に空白区切りで複数指定できる。</td></tr>
+    <tr><td><code>edit</code></td><td><code>field</code> で <code>name</code>、<code>url</code>、<code>shuffle</code> のいずれかを選び、<code>value</code> に新しい値を入力する。URL は一式を置き換える。シャッフル設定は <code>true</code> または <code>false</code>。</td></tr>
+    <tr><td><code>add</code></td><td><code>url</code> に追加する曲や再生リストの URL を1件入力する。追加した項目の番号が返信に表示される。</td></tr>
+    <tr><td><code>remove</code></td><td><code>target</code> に <code>query</code> で確認した番号か、登録時の URL を入力する。同じ URL が複数ある場合は番号で指定する。</td></tr>
+    <tr><td><code>delete</code></td><td>指定した再生リストの登録を削除する。</td></tr>
+    <tr><td><code>play</code></td><td>登録元の URL から曲一覧を取得し直し、今いるサーバーのキューに追加する。返信の登録元リンクはプレビューを抑えて表示する。</td></tr>
+    <tr><td><code>query</code></td><td>登録元の番号とリンク、シャッフル設定、最後に取得した日時と曲数を表示する。</td></tr>
+    <tr><td><code>list</code></td><td>自分の登録と最後に取得できた曲数を表示する。任意の <code>page</code> でページを選べる。</td></tr>
   </tbody>
 </table>
-<p>登録は Discord ユーザー ID ごとに <code>state/playsets/</code> に保存する。呼び出すたびに URL から曲一覧を取得し直す。最後に取得できた曲一覧は参照用に保持する。</p>
-<p>登録済みの URL には今の並び順で番号を割り振る。個別に取り除いた後も、残った URL の番号は維持する。</p>
+<p>番号は登録した URL 1件ごとに追加順で付く。個別に取り除いた後も、残った URL は同じ番号で指定できる。</p>
+<p>登録は同じ Discord アカウントで、Bot が参加しているサーバー間で使える。保存先は <code>state/playsets/</code> で、最後に取得できた曲一覧を参照用に保持する。</p>
 
 <h2 id="internals">内部仕様</h2>
 
@@ -331,7 +336,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
 </ul>
 
 <h3>9. DAVE（E2EE）と disgo の落とし穴</h3>
-<table>
+<table class="wrapping-table">
   <thead><tr><th>問題</th><th>対策（実装済み）</th></tr></thead>
   <tbody>
     <tr><td>DAVE 非対応だとVCに入れない（2026年以降の必須要件）</td><td><code>voice.WithDaveSessionCreateFunc(session.CreateFunc())</code>（<code>dave-go</code>、純Goなので cgo 不要）</td></tr>
@@ -410,7 +415,7 @@ docker compose logs -f</code></pre>
   </tbody>
 </table>
 <h3>CI とイメージ配布（GHCR）</h3>
-<table>
+<table class="wrapping-table">
   <thead><tr><th>ワークフロー</th><th>トリガ</th><th>内容</th></tr></thead>
   <tbody>
     <tr><td><code>.github/workflows/ci.yml</code></td><td>main への push / PR</td>
