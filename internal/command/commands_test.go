@@ -152,6 +152,12 @@ func TestPlaysetCommandsFollowTheUserAcrossGuilds(t *testing.T) {
 	if details.Flags&discord.MessageFlagSuppressEmbeds == 0 || len(details.Embeds) != 0 {
 		t.Fatalf("query should suppress link previews: %+v", details)
 	}
+	for _, command := range []string{"ps", "playset"} {
+		show := dispatchPlaysetMessage(t, mux, 102, userID, command, "show", query)
+		if show.Content != details.Content || show.Flags != details.Flags {
+			t.Fatalf("/%s show differs from /ps query: %+v", command, show)
+		}
+	}
 	if got := dispatchPlayset(t, mux, 102, userID+1, "playset", "query", query); !strings.Contains(got, "見つかりません") {
 		t.Fatalf("another user's query = %q", got)
 	}

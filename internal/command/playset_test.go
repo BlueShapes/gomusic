@@ -22,7 +22,7 @@ func TestPlaysetDefinitionsIncludeEveryOperationAndShuffle(t *testing.T) {
 		}
 		subcommands[subcommand.Name] = subcommand
 	}
-	for _, name := range []string{"register", "edit", "add", "remove", "delete", "play", "query", "list"} {
+	for _, name := range []string{"register", "edit", "add", "remove", "delete", "play", "query", "show", "list"} {
 		if _, ok := subcommands[name]; !ok {
 			t.Errorf("missing /playset %s subcommand", name)
 		}

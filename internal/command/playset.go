@@ -27,6 +27,13 @@ func playsetOptions() []discord.ApplicationCommandOption {
 		Name: "name", Description: "再生リスト名", DescriptionLocalizations: playsetEnglishDescriptions("Playset name"),
 		Required: true, MaxLength: ptr(64),
 	}
+	query := discord.ApplicationCommandOptionSubCommand{
+		Name: "query", Description: "登録元の番号とリンク、再生リストの設定を表示します",
+		DescriptionLocalizations: playsetEnglishDescriptions("Show source numbers, links, and playset settings"),
+		Options:                  []discord.ApplicationCommandOption{sourceName},
+	}
+	show := query
+	show.Name = "show"
 	fieldChoices := []discord.ApplicationCommandOptionChoiceString{
 		{Name: "name", Value: "name"},
 		{Name: "url", Value: "url"},
@@ -86,11 +93,8 @@ func playsetOptions() []discord.ApplicationCommandOption {
 			Description: "登録した再生リストをキューへ追加します",
 			Options:     []discord.ApplicationCommandOption{discord.ApplicationCommandOptionString{Name: "name", Description: "再生リスト名", Required: true, MaxLength: ptr(64)}},
 		},
-		discord.ApplicationCommandOptionSubCommand{
-			Name: "query", Description: "登録元の番号とリンク、再生リストの設定を表示します",
-			DescriptionLocalizations: playsetEnglishDescriptions("Show source numbers, links, and playset settings"),
-			Options:                  []discord.ApplicationCommandOption{sourceName},
-		},
+		query,
+		show,
 		discord.ApplicationCommandOptionSubCommand{
 			Name:        "list",
 			Description: "登録した再生リストを表示します",
@@ -117,7 +121,7 @@ func handlePlayset(b *bot.Bot) handler.SlashCommandHandler {
 			return deletePlayset(b, data, e)
 		case "play":
 			return playPlayset(b, data, e)
-		case "query":
+		case "query", "show":
 			return queryPlayset(b, data, e)
 		case "list":
 			return listPlaysets(b, data, e)
