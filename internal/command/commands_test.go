@@ -182,6 +182,36 @@ func dispatchPlayset(t *testing.T, mux *handler.Mux, guildID, userID snowflake.I
 	return dispatchPlaysetMessage(t, mux, guildID, userID, command, subcommand, options).Content
 }
 
+func TestPlaysetAddAndRemoveByNumberAndURL(t *testing.T) {
+	const owner snowflake.ID = 220
+	const options = `[{"name":"name","type":3,"value":"Music"}]`
+	const targetFormat = `[{"name":"name","type":3,"value":"Music"},{"name":"target","type":3,"value":%q}]`
+	store := playset.New(t.TempDir())
+	if err := store.Register(owner, "Music", []string{"https://example.com/first"}, false); err != nil {
+		t.Fatal(err)
+	}
+	mux := Register(&bot.Bot{Log: slog.Default(), Playsets: store}, nil)
+	add := `[{"name":"name","type":3,"value":"Music"},{"name":"url","type":3,"value":"https://example.com/second"}]`
+	if got := dispatchPlayset(t, mux, 102, owner, "ps", "add", add); !strings.Contains(got, "[登録元 2](https://example.com/second)") {
+		t.Fatalf("add response = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 101, owner+1, "playset", "remove", fmt.Sprintf(targetFormat, "2")); !strings.Contains(got, "再生リストが見つかりません") {
+		t.Fatalf("non-owner remove response = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 101, owner, "playset", "remove", fmt.Sprintf(targetFormat, "1")); !strings.Contains(got, "[登録元 1](https://example.com/first)") {
+		t.Fatalf("remove by number response = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 102, owner, "ps", "query", options); !strings.Contains(got, "[登録元 2](https://example.com/second)") || strings.Contains(got, "first") {
+		t.Fatalf("query after remove = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 102, owner, "ps", "remove", fmt.Sprintf(targetFormat, "https://example.com/second")); !strings.Contains(got, "[登録元 2](https://example.com/second)") {
+		t.Fatalf("remove by URL response = %q", got)
+	}
+	if got := dispatchPlayset(t, mux, 102, owner, "ps", "play", options); !strings.Contains(got, "/ps add") {
+		t.Fatalf("the empty playset did not explain how to add a URL: %q", got)
+	}
+}
+
 func dispatchPlaysetMessage(t *testing.T, mux *handler.Mux, guildID, userID snowflake.ID, command, subcommand, options string) discord.MessageCreate {
 	t.Helper()
 	interaction, err := discord.UnmarshalInteraction([]byte(fmt.Sprintf(

@@ -191,7 +191,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
       <td><code>query</code>（必須）、<code>select</code>・<code>shuffle</code>（任意）</td>
       <td>URL は曲、プレイリスト、ライブ配信をキューへ。URL の後に <code>shuffle</code> を付けるか <code>shuffle:true</code> で、今回追加する曲をシャッフル。文字検索では <code>select:true</code> で最大5件から選択</td>
     </tr>
-    <tr><td><code>/playset</code> <code>/ps</code></td><td><code>register</code> / <code>edit</code> / <code>delete</code> / <code>play</code> / <code>query</code> / <code>list</code></td><td>Discord ユーザーごとに、複数のサーバーから使える再生リストを管理</td></tr>
+    <tr><td><code>/playset</code> <code>/ps</code></td><td><code>register</code> / <code>edit</code> / <code>add</code> / <code>remove</code> / <code>delete</code> / <code>play</code> / <code>query</code> / <code>list</code></td><td>Discord ユーザーごとに、複数のサーバーから使える再生リストを管理</td></tr>
     <tr><td><code>/pause</code></td><td>—</td><td>一時停止／再開のトグル。位置は止まる</td></tr>
     <tr><td><code>/skip</code></td><td>—</td><td>現在の曲を打ち切り、次の曲へ</td></tr>
     <tr><td><code>/seek</code></td><td><code>position</code>（<code>90</code> / <code>1:30</code> / <code>1:02:03</code>）</td><td>録音済み音源で曲長内の絶対位置へ移動</td></tr>
@@ -226,13 +226,16 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
   <tbody>
     <tr><td><code>register</code></td><td><code>name</code>、<code>url</code>、任意の <code>url2</code>・<code>shuffle</code></td><td>登録する。各 URL 欄に空白区切りで複数入力できる</td></tr>
     <tr><td><code>edit</code></td><td><code>name</code>、<code>field</code>、<code>value</code></td><td><code>field</code> に <code>name</code> / <code>url</code> / <code>shuffle</code> を指定。URL は一式を置き換える。シャッフル設定は <code>true</code> または <code>false</code></td></tr>
+    <tr><td><code>add</code></td><td><code>name</code>、<code>url</code></td><td>曲や再生リストの URL を1件追加し、追加順の番号を割り振る</td></tr>
+    <tr><td><code>remove</code></td><td><code>name</code>、<code>target</code></td><td>番号または登録時の URL を指定して1件取り除く。同じ URL が複数あるときは番号で指定する</td></tr>
     <tr><td><code>delete</code></td><td><code>name</code></td><td>本人の登録を削除</td></tr>
     <tr><td><code>play</code></td><td><code>name</code></td><td>登録 URL をすべて取得し、今いるサーバーのキューにまとめて追加。登録元はプレビューなしのテキストリンクで表示</td></tr>
-    <tr><td><code>query</code></td><td><code>name</code></td><td>登録元のテキストリンク、シャッフル設定、最後に取得した日時と曲数を表示</td></tr>
+    <tr><td><code>query</code></td><td><code>name</code></td><td>登録元の番号とテキストリンク、シャッフル設定、最後に取得した日時と曲数を表示</td></tr>
     <tr><td><code>list</code></td><td>任意の <code>page</code></td><td>本人の登録と、最後に取得できた曲数を表示</td></tr>
   </tbody>
 </table>
 <p>登録は Discord ユーザー ID ごとに <code>state/playsets/</code> に保存する。呼び出すたびに URL から曲一覧を取得し直す。最後に取得できた曲一覧は参照用に保持する。</p>
+<p>登録済みの URL には今の並び順で番号を割り振る。個別に取り除いた後も、残った URL の番号は維持する。</p>
 
 <h2 id="internals">内部仕様</h2>
 

@@ -3,6 +3,7 @@ package playset
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -235,5 +236,151 @@ func TestOldRefreshCannotRestoreCacheAfterSourceChangeAndRevert(t *testing.T) {
 	}
 	if len(set.Tracks) != 0 {
 		t.Fatalf("old refresh restored a stale cache: %+v", set.Tracks)
+	}
+}
+
+func TestLegacySourcesGetStableNumbersAndNeverReuseRemovedNumbers(t *testing.T) {
+	dir := t.TempDir()
+	user := snowflake.ID(901)
+	path := filepath.Join(dir, user.String()+".json")
+	if err := os.WriteFile(path, []byte(`{"mix":{"name":"mix","urls":["https://example.test/one","https://example.test/two"],"shuffle":false}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := New(dir)
+	set, err := store.Get(user, "mix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := set.Sources(); len(got) != 2 || got[0] != (Source{Number: 1, URL: "https://example.test/one"}) || got[1] != (Source{Number: 2, URL: "https://example.test/two"}) {
+		t.Fatalf("legacy sources = %+v", got)
+	}
+
+	added, err := store.AddURL(user, "MIX", "https://example.test/three")
+	if err != nil || added.Number != 3 {
+		t.Fatalf("add after legacy migration = %+v, %v", added, err)
+	}
+	for _, number := range []int{1, 2, 3} {
+		if _, err := store.RemoveURL(user, "mix", number, ""); err != nil {
+			t.Fatalf("remove source %d: %v", number, err)
+		}
+	}
+	added, err = store.AddURL(user, "mix", "https://example.test/four")
+	if err != nil || added.Number != 4 {
+		t.Fatalf("number was reused after removing all sources: %+v, %v", added, err)
+	}
+
+	reopened, err := New(dir).Get(user, "mix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reopened.Sources(); len(got) != 1 || got[0] != added {
+		t.Fatalf("persisted sources = %+v, want %+v", got, added)
+	}
+}
+
+func TestSourceMutationsAreUserScopedAndInvalidateCache(t *testing.T) {
+	store := New(t.TempDir())
+	firstUser, secondUser := snowflake.ID(902), snowflake.ID(903)
+	url := "https://example.test/playlist"
+	for _, user := range []snowflake.ID{firstUser, secondUser} {
+		if err := store.Register(user, "mix", []string{url}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.SaveCache(user, "mix", []string{url}, []audio.Track{{ID: user.String()}}, time.Now().UTC().Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	added, err := store.AddURL(firstUser, "mix", "https://example.test/second")
+	if err != nil || added.Number != 2 {
+		t.Fatalf("add source = %+v, %v", added, err)
+	}
+	first, err := store.Get(firstUser, "mix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Tracks) != 0 || !first.CachedAt.IsZero() {
+		t.Fatalf("add retained stale cache: %+v", first)
+	}
+	second, err := store.Get(secondUser, "mix")
+	if err != nil || len(second.URLs) != 1 || len(second.Tracks) != 1 || second.URLs[0] != url {
+		t.Fatalf("other user's set changed: %+v, %v", second, err)
+	}
+
+	if err := store.SaveCache(firstUser, "mix", first.URLs, []audio.Track{{ID: "fresh"}}, time.Now().UTC().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoveURL(firstUser, "mix", 0, "https://example.test/second"); err != nil {
+		t.Fatal(err)
+	}
+	first, err = store.Get(firstUser, "mix")
+	if err != nil || len(first.Tracks) != 0 || !first.CachedAt.IsZero() || len(first.URLs) != 1 {
+		t.Fatalf("remove did not invalidate cache: %+v, %v", first, err)
+	}
+}
+
+func TestRemoveSourceByDuplicateURLRequiresNumber(t *testing.T) {
+	store := New(t.TempDir())
+	user := snowflake.ID(904)
+	duplicate := "https://example.test/repeated"
+	if err := store.Register(user, "mix", []string{duplicate, duplicate}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RemoveURL(user, "mix", 0, duplicate); !errors.Is(err, ErrSourceAmbiguous) {
+		t.Fatalf("duplicate URL removal error = %v", err)
+	}
+	removed, err := store.RemoveURL(user, "mix", 2, duplicate)
+	if err != nil || removed != (Source{Number: 2, URL: duplicate}) {
+		t.Fatalf("remove duplicate by number = %+v, %v", removed, err)
+	}
+	if _, err := store.RemoveURL(user, "mix", 0, duplicate); err != nil {
+		t.Fatalf("remaining duplicate should be unambiguous: %v", err)
+	}
+	if _, err := store.RemoveURL(user, "mix", 1, ""); !errors.Is(err, ErrSourceNotFound) {
+		t.Fatalf("missing number removal error = %v", err)
+	}
+}
+
+func TestEditURLsPreservesNumbersWhenUnchangedAndAllocatesFreshNumbersWhenChanged(t *testing.T) {
+	store := New(t.TempDir())
+	user := snowflake.ID(905)
+	urls := []string{"https://example.test/one", "https://example.test/two"}
+	if err := store.Register(user, "mix", urls, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Edit(user, "mix", Edit{URLs: &urls}); err != nil {
+		t.Fatal(err)
+	}
+	set, err := store.Get(user, "mix")
+	if err != nil || set.Sources()[0].Number != 1 || set.Sources()[1].Number != 2 {
+		t.Fatalf("unchanged URL edit changed source IDs: %+v, %v", set.Sources(), err)
+	}
+	changed := []string{"https://example.test/replacement"}
+	if err := store.Edit(user, "mix", Edit{URLs: &changed}); err != nil {
+		t.Fatal(err)
+	}
+	set, err = store.Get(user, "mix")
+	if err != nil || len(set.Sources()) != 1 || set.Sources()[0].Number != 3 {
+		t.Fatalf("changed URL edit did not allocate fresh ID: %+v, %v", set.Sources(), err)
+	}
+}
+
+func TestLoadRejectsMalformedPersistedSourceNumbers(t *testing.T) {
+	invalidRecords := []string{
+		`{"mix":{"name":"mix","urls":["one","two"],"source_numbers":[1],"next_source_number":2}}`,
+		`{"mix":{"name":"mix","urls":["one"],"source_numbers":[0],"next_source_number":2}}`,
+		`{"mix":{"name":"mix","urls":["one","two"],"source_numbers":[1,1],"next_source_number":3}}`,
+		`{"mix":{"name":"mix","urls":["one","two"],"source_numbers":[2,1],"next_source_number":3}}`,
+		`{"mix":{"name":"mix","urls":["one"],"source_numbers":[1],"next_source_number":1}}`,
+	}
+	for i, record := range invalidRecords {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "906.json"), []byte(record), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(dir).Get(snowflake.ID(906), "mix"); !errors.Is(err, ErrInvalidSources) {
+			t.Errorf("invalid source metadata case %d error = %v", i+1, err)
+		}
 	}
 }

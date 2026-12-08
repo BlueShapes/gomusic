@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,10 @@ const (
 )
 
 func playsetOptions() []discord.ApplicationCommandOption {
+	sourceName := discord.ApplicationCommandOptionString{
+		Name: "name", Description: "再生リスト名", DescriptionLocalizations: playsetEnglishDescriptions("Playset name"),
+		Required: true, MaxLength: ptr(64),
+	}
 	fieldChoices := []discord.ApplicationCommandOptionChoiceString{
 		{Name: "name", Value: "name"},
 		{Name: "url", Value: "url"},
@@ -48,6 +53,30 @@ func playsetOptions() []discord.ApplicationCommandOption {
 			},
 		},
 		discord.ApplicationCommandOptionSubCommand{
+			Name: "add", Description: "再生リストに URL を1件追加します",
+			DescriptionLocalizations: playsetEnglishDescriptions("Add one URL to a playset"),
+			Options: []discord.ApplicationCommandOption{
+				sourceName,
+				discord.ApplicationCommandOptionString{
+					Name: "url", Description: "追加する曲や再生リストの URL",
+					DescriptionLocalizations: playsetEnglishDescriptions("URL of the track or playlist to add"),
+					Required:                 true, MaxLength: ptr(6000),
+				},
+			},
+		},
+		discord.ApplicationCommandOptionSubCommand{
+			Name: "remove", Description: "再生リストから登録元を1件取り除きます",
+			DescriptionLocalizations: playsetEnglishDescriptions("Remove one source from a playset"),
+			Options: []discord.ApplicationCommandOption{
+				sourceName,
+				discord.ApplicationCommandOptionString{
+					Name: "target", Description: "query に表示される番号、または登録時の URL",
+					DescriptionLocalizations: playsetEnglishDescriptions("Source number shown by query, or the original URL"),
+					Required:                 true, MaxLength: ptr(6000),
+				},
+			},
+		},
+		discord.ApplicationCommandOptionSubCommand{
 			Name:        "delete",
 			Description: "再生リストを削除します",
 			Options:     []discord.ApplicationCommandOption{discord.ApplicationCommandOptionString{Name: "name", Description: "再生リスト名", Required: true, MaxLength: ptr(64)}},
@@ -58,9 +87,9 @@ func playsetOptions() []discord.ApplicationCommandOption {
 			Options:     []discord.ApplicationCommandOption{discord.ApplicationCommandOptionString{Name: "name", Description: "再生リスト名", Required: true, MaxLength: ptr(64)}},
 		},
 		discord.ApplicationCommandOptionSubCommand{
-			Name:        "query",
-			Description: "登録した再生リストの情報を表示します",
-			Options:     []discord.ApplicationCommandOption{discord.ApplicationCommandOptionString{Name: "name", Description: "再生リスト名", Required: true, MaxLength: ptr(64)}},
+			Name: "query", Description: "登録元の番号とリンク、再生リストの設定を表示します",
+			DescriptionLocalizations: playsetEnglishDescriptions("Show source numbers, links, and playset settings"),
+			Options:                  []discord.ApplicationCommandOption{sourceName},
 		},
 		discord.ApplicationCommandOptionSubCommand{
 			Name:        "list",
@@ -80,6 +109,10 @@ func handlePlayset(b *bot.Bot) handler.SlashCommandHandler {
 			return registerPlayset(b, data, e)
 		case "edit":
 			return editPlayset(b, data, e)
+		case "add":
+			return addPlaysetSource(b, data, e)
+		case "remove":
+			return removePlaysetSource(b, data, e)
 		case "delete":
 			return deletePlayset(b, data, e)
 		case "play":
@@ -92,6 +125,44 @@ func handlePlayset(b *bot.Bot) handler.SlashCommandHandler {
 			return reply(e, "サブコマンドが不正です。")
 		}
 	}
+}
+
+func addPlaysetSource(b *bot.Bot, data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+	locale := e.Locale()
+	urls, err := playsetURLs(data.String("url"))
+	if err != nil || len(urls) != 1 {
+		return playsetReply(e, playsetCopy(locale, "追加する URL を1件入力してください。", "Enter one track or playlist URL."))
+	}
+	name := data.String("name")
+	source, err := b.Playsets.AddURL(e.User().ID, name, urls[0])
+	if err != nil {
+		return playsetReply(e, playsetSourceError(locale, err))
+	}
+	text := fmt.Sprintf(playsetCopy(locale, "再生リスト「%s」に追加しました。", "Added to playset “%s”."), displayPlaysetName(name))
+	return e.CreateMessage(playsetSourceMessage(locale, text, []playset.Source{source}))
+}
+
+func removePlaysetSource(b *bot.Bot, data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+	locale := e.Locale()
+	target := strings.TrimSpace(data.String("target"))
+	number, err := strconv.Atoi(strings.TrimPrefix(target, "#"))
+	sourceURL := ""
+	if err != nil || number <= 0 {
+		urls, err := playsetURLs(target)
+		if err != nil || len(urls) != 1 {
+			return playsetReply(e, playsetCopy(locale,
+				"`/ps query` に表示される番号か、登録時の URL を1件入力してください。",
+				"Enter a source number from `/ps query` or one original URL."))
+		}
+		number, sourceURL = 0, urls[0]
+	}
+	name := data.String("name")
+	source, err := b.Playsets.RemoveURL(e.User().ID, name, number, sourceURL)
+	if err != nil {
+		return playsetReply(e, playsetSourceError(locale, err))
+	}
+	text := fmt.Sprintf(playsetCopy(locale, "再生リスト「%s」から取り除きました。", "Removed from playset “%s”."), displayPlaysetName(name))
+	return e.CreateMessage(playsetSourceMessage(locale, text, []playset.Source{source}))
 }
 
 func registerPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
@@ -179,6 +250,12 @@ func playPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handle
 	if err != nil {
 		return reply(e, playsetError(err))
 	}
+	sources := set.Sources()
+	if len(sources) == 0 {
+		return playsetReply(e, playsetCopy(e.Locale(),
+			"登録元がありません。`/ps add` で URL を追加してください。",
+			"This playset is empty. Add a URL with `/ps add`."))
+	}
 	channelID, message := playChannel(b, e)
 	if message != "" {
 		return reply(e, message)
@@ -193,10 +270,10 @@ func playPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handle
 	if err != nil {
 		index := sourceIndex(err)
 		b.Log.Error("resolve playset failed", "user_id", e.User().ID, "source_index", index)
-		if index > 0 {
-			return deferredPlaysetSourceReply(e, fmt.Sprintf("再生リストの%d件目のURLを取得できませんでした。キューは変更していません。", index), set.URLs)
+		if index > 0 && index <= len(sources) {
+			return deferredPlaysetSourceReply(e, fmt.Sprintf("登録元 %d から曲を取得できませんでした。", sources[index-1].Number), sources)
 		}
-		return deferredPlaysetSourceReply(e, "再生リスト内の曲を取得できませんでした。キューは変更していません。", set.URLs)
+		return deferredPlaysetSourceReply(e, "再生リスト内の曲を取得できませんでした。", sources)
 	}
 	cacheErr := b.Playsets.SaveCache(e.User().ID, set.Name, set.URLs, tracks, startedAt)
 	if cacheErr != nil {
@@ -206,17 +283,17 @@ func playPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handle
 		shuffleTracks(tracks)
 	}
 	if err := enqueueTracks(b, *e.GuildID(), e.User().ID, channelID, tracks); err != nil {
-		return deferredPlaysetSourceReply(e, err.Error(), set.URLs)
+		return deferredPlaysetSourceReply(e, err.Error(), sources)
 	}
 	messageText := fmt.Sprintf("再生リスト「%s」から %d 曲をキューに追加しました。", displayPlaysetName(set.Name), len(tracks))
 	if cacheErr != nil {
 		messageText += " 再生リストのキャッシュは更新できませんでした。"
 	}
-	return deferredPlaysetSourceReply(e, messageText, set.URLs)
+	return deferredPlaysetSourceReply(e, messageText, sources)
 }
 
-func deferredPlaysetSourceReply(e *handler.CommandEvent, text string, urls []string) error {
-	response := playsetSourceMessage(text, urls)
+func deferredPlaysetSourceReply(e *handler.CommandEvent, text string, sources []playset.Source) error {
+	response := playsetSourceMessage(e.Locale(), text, sources)
 	_, err := e.UpdateInteractionResponse(discord.MessageUpdate{
 		Content:         &response.Content,
 		Files:           response.Files,
@@ -227,16 +304,25 @@ func deferredPlaysetSourceReply(e *handler.CommandEvent, text string, urls []str
 }
 
 func queryPlayset(b *bot.Bot, data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
+	locale := e.Locale()
 	set, err := b.Playsets.Get(e.User().ID, data.String("name"))
 	if err != nil {
-		return reply(e, playsetError(err))
+		return playsetReply(e, playsetSourceError(locale, err))
 	}
-	cache := "未取得"
+	cache := playsetCopy(locale, "未取得", "Not fetched")
 	if !set.CachedAt.IsZero() {
-		cache = fmt.Sprintf("%d 曲（<t:%d:f>）", len(set.Tracks), set.CachedAt.Unix())
+		cache = fmt.Sprintf(playsetCopy(locale, "%d 曲（<t:%d:f>）", "%d tracks (<t:%d:f>)"), len(set.Tracks), set.CachedAt.Unix())
 	}
-	text := fmt.Sprintf("再生リスト「%s」\nシャッフル %s\n最終取得 %s", displayPlaysetName(set.Name), playsetShuffleLabel(set.Shuffle), cache)
-	return e.CreateMessage(playsetSourceMessage(text, set.URLs))
+	text := fmt.Sprintf(
+		playsetCopy(locale, "再生リスト「%s」\nシャッフル %s\n最終取得 %s", "Playset “%s”\nShuffle %s\nLast fetched %s"),
+		displayPlaysetName(set.Name), playsetShuffleLabel(set.Shuffle), cache,
+	)
+	sources := set.Sources()
+	if len(sources) == 0 {
+		text += playsetCopy(locale, "\n登録元がありません。`/ps add` で URL を追加できます。",
+			"\nThis playset is empty. Add a URL with `/ps add`.")
+	}
+	return e.CreateMessage(playsetSourceMessage(locale, text, sources))
 }
 
 func playsetShuffleLabel(shuffle bool) string {
@@ -248,8 +334,9 @@ func playsetShuffleLabel(shuffle bool) string {
 
 // Use masked text links for stored sources. Retain links beyond the message
 // limit in an attachment to the same private response.
-func playsetSourceMessage(text string, urls []string) discord.MessageCreate {
-	const overflowNotice = "\n残りの登録元は添付の playset-links.md にあります。"
+func playsetSourceMessage(locale discord.Locale, text string, sources []playset.Source) discord.MessageCreate {
+	overflowNotice := playsetCopy(locale, "\n残りの登録元は添付の playset-links.md にあります。",
+		"\nThe remaining sources are in the attached playset-links.md.")
 	response := discord.MessageCreate{
 		Content:         text,
 		Flags:           discord.MessageFlagEphemeral | discord.MessageFlagSuppressEmbeds,
@@ -257,12 +344,13 @@ func playsetSourceMessage(text string, urls []string) discord.MessageCreate {
 	}
 	var overflow strings.Builder
 	escapeAngles := strings.NewReplacer("<", "%3C", ">", "%3E")
-	for i, sourceURL := range urls {
-		sourceURL = escapeAngles.Replace(sourceURL)
-		link := fmt.Sprintf("[登録元 %d](%s)", i+1, sourceURL)
+	for _, source := range sources {
+		sourceURL := escapeAngles.Replace(source.URL)
+		label := fmt.Sprintf(playsetCopy(locale, "登録元 %d", "Source %d"), source.Number)
+		link := fmt.Sprintf("[%s](%s)", label, sourceURL)
 		if strings.ContainsAny(sourceURL, "()\\") {
 			// Angle-bracket autolinks keep parentheses in signed URLs intact.
-			link = fmt.Sprintf("登録元 %d <%s>", i+1, sourceURL)
+			link = fmt.Sprintf("%s <%s>", label, sourceURL)
 		}
 		if overflow.Len() == 0 && len(response.Content)+len(link)+1+len(overflowNotice) <= playsetMessageLimit {
 			response.Content += "\n" + link
@@ -272,9 +360,38 @@ func playsetSourceMessage(text string, urls []string) discord.MessageCreate {
 	}
 	if overflow.Len() > 0 {
 		response.Content += overflowNotice
-		response.Files = []*discord.File{discord.NewFile("playset-links.md", "再生リストの登録元", strings.NewReader(overflow.String()))}
+		response.Files = []*discord.File{discord.NewFile("playset-links.md",
+			playsetCopy(locale, "再生リストの登録元", "Playset sources"), strings.NewReader(overflow.String()))}
 	}
 	return response
+}
+
+func playsetSourceError(locale discord.Locale, err error) string {
+	switch {
+	case errors.Is(err, playset.ErrSourceNotFound):
+		return playsetCopy(locale, "指定した登録元が見つかりません。`/ps query` で確認できます。",
+			"Source not found. Check the playset with `/ps query`.")
+	case errors.Is(err, playset.ErrSourceAmbiguous):
+		return playsetCopy(locale, "同じ URL が複数あります。`/ps query` に表示される番号で指定してください。",
+			"That URL appears more than once. Use a source number from `/ps query`.")
+	case errors.Is(err, playset.ErrNotFound):
+		return playsetCopy(locale, "再生リストが見つかりません。", "Playset not found.")
+	case errors.Is(err, playset.ErrInvalidName):
+		return playsetCopy(locale, "再生リスト名を確認してください。", "Check the playset name.")
+	default:
+		return playsetCopy(locale, "再生リストを読み書きできませんでした。", "Could not access the playset.")
+	}
+}
+
+func playsetEnglishDescriptions(text string) map[discord.Locale]string {
+	return map[discord.Locale]string{discord.LocaleEnglishUS: text, discord.LocaleEnglishGB: text}
+}
+
+func playsetCopy(locale discord.Locale, ja, en string) string {
+	if locale == discord.LocaleEnglishUS || locale == discord.LocaleEnglishGB {
+		return en
+	}
+	return ja
 }
 
 func playsetURLs(values ...string) ([]string, error) {

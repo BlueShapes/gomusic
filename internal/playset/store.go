@@ -20,9 +20,12 @@ import (
 )
 
 var (
-	ErrNotFound    = errors.New("playset not found")
-	ErrExists      = errors.New("playset already exists")
-	ErrInvalidName = errors.New("invalid playset name")
+	ErrNotFound        = errors.New("playset not found")
+	ErrExists          = errors.New("playset already exists")
+	ErrInvalidName     = errors.New("invalid playset name")
+	ErrSourceNotFound  = errors.New("playset source not found")
+	ErrSourceAmbiguous = errors.New("playset source URL is ambiguous")
+	ErrInvalidSources  = errors.New("invalid playset source numbering")
 )
 
 // Set contains a user's playset settings and its latest reference snapshot.
@@ -31,11 +34,31 @@ type Set struct {
 	Name    string   `json:"name"`
 	URLs    []string `json:"urls"`
 	Shuffle bool     `json:"shuffle"`
+	// SourceNumbers aligns with URLs and preserves each source's stable number.
+	// NextSourceNumber is monotonic so removed numbers are never reused.
+	SourceNumbers    []int `json:"source_numbers"`
+	NextSourceNumber int   `json:"next_source_number"`
 	// SourcesUpdatedAt rejects refreshes that began before the current URL set.
 	SourcesUpdatedAt time.Time     `json:"sources_updated_at,omitempty"`
 	Tracks           []audio.Track `json:"tracks,omitempty"`
 	CachedAt         time.Time     `json:"cached_at,omitempty"`
 	CacheCount       int           `json:"-"`
+}
+
+// Source is one ordered URL in a saved playset.
+type Source struct {
+	Number int
+	URL    string
+}
+
+// Sources returns URLs with their stable source numbers. Legacy playsets that
+// predate source numbering are assigned deterministic numbers in URL order.
+func (set Set) Sources() []Source {
+	sources := make([]Source, len(set.URLs))
+	for i, url := range set.URLs {
+		sources[i] = Source{Number: set.SourceNumbers[i], URL: url}
+	}
+	return sources
 }
 
 // Edit contains the optional fields changed by one edit request.
@@ -71,8 +94,99 @@ func (s *Store) Register(user snowflake.ID, name string, urls []string, shuffle 
 	if _, exists := findSetKey(sets, name); exists {
 		return ErrExists
 	}
-	sets[key] = Set{Name: strings.TrimSpace(name), URLs: cloneStrings(urls), Shuffle: shuffle, SourcesUpdatedAt: time.Now().UTC()}
+	set := Set{Name: strings.TrimSpace(name), URLs: cloneStrings(urls), Shuffle: shuffle, SourcesUpdatedAt: time.Now().UTC()}
+	set.SourceNumbers = make([]int, len(set.URLs))
+	for i := range set.URLs {
+		set.SourceNumbers[i] = i + 1
+	}
+	set.NextSourceNumber = len(set.URLs) + 1
+	sets[key] = set
 	return s.writeLocked(user, sets)
+}
+
+// AddURL appends a source and assigns it a never-before-used number.
+func (s *Store) AddURL(user snowflake.ID, name, sourceURL string) (Source, error) {
+	if _, err := nameKey(name); err != nil {
+		return Source{}, err
+	}
+	if sourceURL == "" {
+		return Source{}, ErrSourceNotFound
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sets, err := s.readLocked(user)
+	if err != nil {
+		return Source{}, err
+	}
+	key, exists := findSetKey(sets, name)
+	if !exists {
+		return Source{}, ErrNotFound
+	}
+	set := sets[key]
+	source := Source{Number: set.NextSourceNumber, URL: sourceURL}
+	set.URLs = append(set.URLs, sourceURL)
+	set.SourceNumbers = append(set.SourceNumbers, source.Number)
+	set.NextSourceNumber = source.Number + 1
+	invalidateCache(&set)
+	sets[key] = set
+	if err := s.writeLocked(user, sets); err != nil {
+		return Source{}, err
+	}
+	return source, nil
+}
+
+// RemoveURL removes a source by positive number or exact URL. When number is
+// positive it takes precedence; URL matching must be unique to be removable.
+func (s *Store) RemoveURL(user snowflake.ID, name string, number int, sourceURL string) (Source, error) {
+	if _, err := nameKey(name); err != nil {
+		return Source{}, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	sets, err := s.readLocked(user)
+	if err != nil {
+		return Source{}, err
+	}
+	key, exists := findSetKey(sets, name)
+	if !exists {
+		return Source{}, ErrNotFound
+	}
+	set := sets[key]
+
+	index := -1
+	if number > 0 {
+		for i, candidate := range set.SourceNumbers {
+			if candidate == number {
+				index = i
+				break
+			}
+		}
+	} else if sourceURL != "" {
+		for i, candidate := range set.URLs {
+			if candidate == sourceURL {
+				if index >= 0 {
+					return Source{}, ErrSourceAmbiguous
+				}
+				index = i
+			}
+		}
+	}
+	if index < 0 {
+		return Source{}, ErrSourceNotFound
+	}
+	removed := Source{Number: set.SourceNumbers[index], URL: set.URLs[index]}
+	set.URLs = slices.Delete(set.URLs, index, index+1)
+	set.SourceNumbers = slices.Delete(set.SourceNumbers, index, index+1)
+	invalidateCache(&set)
+	sets[key] = set
+	if err := s.writeLocked(user, sets); err != nil {
+		return Source{}, err
+	}
+	return removed, nil
 }
 
 func (s *Store) Get(user snowflake.ID, name string) (Set, error) {
@@ -152,10 +266,11 @@ func (s *Store) Edit(user snowflake.ID, name string, change Edit) error {
 		set.Name = strings.TrimSpace(*change.Name)
 	}
 	if change.URLs != nil {
-		set.URLs = cloneStrings(*change.URLs)
-		set.SourcesUpdatedAt = time.Now().UTC()
-		set.Tracks = nil
-		set.CachedAt = time.Time{}
+		if !slices.Equal(set.URLs, *change.URLs) {
+			set.URLs = cloneStrings(*change.URLs)
+			set.SourceNumbers = allocateSourceNumbers(&set, len(set.URLs))
+			invalidateCache(&set)
+		}
 	}
 	if change.Shuffle != nil {
 		set.Shuffle = *change.Shuffle
@@ -237,6 +352,12 @@ func (s *Store) readLocked(user snowflake.ID) (map[string]Set, error) {
 	if sets == nil {
 		return nil, errors.New("playset file must contain a JSON object")
 	}
+	for key, set := range sets {
+		if err := normalizeSourceMetadata(&set); err != nil {
+			return nil, fmt.Errorf("invalid source metadata for playset %q: %w", set.Name, err)
+		}
+		sets[key] = set
+	}
 	return sets, nil
 }
 
@@ -284,8 +405,54 @@ func findSetKey(sets map[string]Set, name string) (string, bool) {
 
 func cloneSet(set Set) Set {
 	set.URLs = slices.Clone(set.URLs)
+	set.SourceNumbers = slices.Clone(set.SourceNumbers)
 	set.Tracks = slices.Clone(set.Tracks)
 	return set
+}
+
+func normalizeSourceMetadata(set *Set) error {
+	if len(set.SourceNumbers) == 0 && set.NextSourceNumber == 0 {
+		set.SourceNumbers = make([]int, len(set.URLs))
+		for i := range set.URLs {
+			set.SourceNumbers[i] = i + 1
+		}
+		set.NextSourceNumber = len(set.URLs) + 1
+		return nil
+	}
+	if len(set.SourceNumbers) != len(set.URLs) {
+		return ErrInvalidSources
+	}
+	last := 0
+	for _, number := range set.SourceNumbers {
+		if number <= last {
+			return ErrInvalidSources
+		}
+		last = number
+	}
+	if set.NextSourceNumber <= last {
+		return ErrInvalidSources
+	}
+	return nil
+}
+
+func allocateSourceNumbers(set *Set, count int) []int {
+	numbers := make([]int, count)
+	next := set.NextSourceNumber
+	if next < 1 {
+		next = 1
+	}
+	for i := range numbers {
+		numbers[i] = next
+		next++
+	}
+	set.NextSourceNumber = next
+	return numbers
+}
+
+func invalidateCache(set *Set) {
+	set.SourcesUpdatedAt = time.Now().UTC()
+	set.Tracks = nil
+	set.CachedAt = time.Time{}
 }
 
 func cloneStrings(values []string) []string {

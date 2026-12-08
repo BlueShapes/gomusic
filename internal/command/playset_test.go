@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/blueshapes/gomusic/internal/audio"
+	"github.com/blueshapes/gomusic/internal/playset"
 	"github.com/disgoorg/disgo/discord"
 )
 
@@ -21,7 +22,7 @@ func TestPlaysetDefinitionsIncludeEveryOperationAndShuffle(t *testing.T) {
 		}
 		subcommands[subcommand.Name] = subcommand
 	}
-	for _, name := range []string{"register", "edit", "delete", "play", "query", "list"} {
+	for _, name := range []string{"register", "edit", "add", "remove", "delete", "play", "query", "list"} {
 		if _, ok := subcommands[name]; !ok {
 			t.Errorf("missing /playset %s subcommand", name)
 		}
@@ -46,10 +47,10 @@ func TestPlaysetDefinitionsIncludeEveryOperationAndShuffle(t *testing.T) {
 
 func TestPlaysetSourceMessageKeepsLinksWithNoPreview(t *testing.T) {
 	longURL := "https://example.com/" + strings.Repeat("a", playsetMessageLimit)
-	msg := playsetSourceMessage("再生リスト", []string{
-		"https://example.com/a(b)?x=1&y=2",
-		longURL,
-		"https://example.com/third",
+	msg := playsetSourceMessage(discord.LocaleJapanese, "再生リスト", []playset.Source{
+		{Number: 1, URL: "https://example.com/a(b)?x=1&y=2"},
+		{Number: 3, URL: longURL},
+		{Number: 4, URL: "https://example.com/third"},
 	})
 	if !strings.Contains(msg.Content, "登録元 1 <https://example.com/a(b)?x=1&y=2>") || len(msg.Content) > playsetMessageLimit {
 		t.Fatalf("message has an invalid text link or exceeds Discord's limit: %q", msg.Content)
@@ -61,7 +62,7 @@ func TestPlaysetSourceMessageKeepsLinksWithNoPreview(t *testing.T) {
 		t.Fatalf("overflow attachments = %d, want 1", len(msg.Files))
 	}
 	body, err := io.ReadAll(msg.Files[0].Reader)
-	if err != nil || !strings.Contains(string(body), "[登録元 2]("+longURL+")") || !strings.Contains(string(body), "[登録元 3](https://example.com/third)") {
+	if err != nil || !strings.Contains(string(body), "[登録元 3]("+longURL+")") || !strings.Contains(string(body), "[登録元 4](https://example.com/third)") {
 		t.Fatalf("overflow links were not retained, error = %v", err)
 	}
 }
