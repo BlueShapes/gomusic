@@ -45,7 +45,7 @@
 
 | Component | Source | License | Notes |
 | --- | --- | --- | --- |
-| Debian bookworm slim | `node:24-bookworm-slim` のベース | 各種フリーソフトウェア | Debian の `debian/copyright` に従う |
+| Debian bookworm slim | `node:26-bookworm-slim` のベース | 各種フリーソフトウェア | Debian の `debian/copyright` に従う |
 | Node.js 24 | 同上 | MIT | yt-dlp の JS ランタイム（EJS チャレンジ）として使用 |
 | ffmpeg | Debian bookworm (`apt install ffmpeg`) | **GPL-2+** | Debian の `debian/copyright`: "the resulting binaries are licensed under GPL v2+" |
 | yt-dlp | 公式 PyInstaller バイナリ (`yt-dlp_linux`) | Unlicense（パブリックドメイン） | EJS スクリプトを同梱 |
