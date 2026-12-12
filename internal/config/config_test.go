@@ -113,3 +113,63 @@ func TestLoadRejectsDirectory(t *testing.T) {
 		t.Fatal("want an error when the config path is a directory")
 	}
 }
+
+func TestLoadPlaylistLimit(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		settings string
+		want     int
+	}{
+		{name: "default reads the full playlist", want: -1},
+		{name: "zero uses the default", settings: "max_playlist = 0", want: -1},
+		{name: "configured cap is retained", settings: "max_playlist = 100", want: 100},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			content := "[discord]\ntoken = \"test-token\"\nguild_ids = [123]\n[yt_dlp]\n" + test.settings + "\n"
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.YtDlp.MaxPlaylist; got != test.want {
+				t.Fatalf("max_playlist = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+func TestLoadLegacyGuildIDs(t *testing.T) {
+	t.Setenv("DISCORD_TOKEN", "")
+	t.Setenv("DISCORD_GUILD_IDS", "")
+	path := filepath.Join(t.TempDir(), "config.toml")
+	const legacy = `[discord]
+token = "test-token"
+guildId = [123, 456]
+[lavalink]
+host = "ws://unused.example:2333"
+`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Discord.GuildIDs) != 2 || cfg.Discord.GuildIDs[0] != 123 || cfg.Discord.GuildIDs[1] != 456 {
+		t.Fatalf("legacy guild IDs = %v", cfg.Discord.GuildIDs)
+	}
+
+	if err := os.WriteFile(path, []byte("[discord]\ntoken = \"test-token\"\nguildId = [123]\nguild_ids = [789]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Discord.GuildIDs) != 1 || cfg.Discord.GuildIDs[0] != 789 {
+		t.Fatalf("explicit guild_ids = %v", cfg.Discord.GuildIDs)
+	}
+}

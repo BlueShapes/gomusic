@@ -8,7 +8,7 @@
 1. Go バイナリに**静的リンク**される Go モジュール
 2. 配布する**コンテナイメージ**（`ghcr.io/blueshapes/gomusic`）の中身
 
-最終更新: 2026-11-03
+最終更新: 2026-12-01
 
 ## Go modules linked into the binary
 
@@ -17,16 +17,16 @@
 | Module | Version | License | License text |
 | --- | --- | --- | --- |
 | `github.com/BurntSushi/toml` | v1.6.0 | MIT | [COPYING](https://github.com/BurntSushi/toml/blob/v1.6.0/COPYING) |
-| `github.com/disgoorg/disgo` | v0.19.6 | Apache-2.0 | [LICENSE](https://github.com/disgoorg/disgo/blob/v0.19.6/LICENSE) |
-| `github.com/disgoorg/godave` | v0.2.0 | Apache-2.0 | [LICENSE](https://github.com/disgoorg/godave/blob/v0.2.0/LICENSE) |
+| `github.com/disgoorg/disgo` | v0.20.0 | Apache-2.0 | [LICENSE](https://github.com/disgoorg/disgo/blob/v0.20.0/LICENSE) |
+| `github.com/disgoorg/godave` | v0.3.0 | Apache-2.0 | [LICENSE](https://github.com/disgoorg/godave/blob/v0.3.0/LICENSE) |
 | `github.com/disgoorg/json/v2` | v2.0.0 | Apache-2.0 | [LICENSE](https://github.com/disgoorg/json/blob/v2.0.0/LICENSE) |
 | `github.com/disgoorg/omit` | v1.0.0 | Apache-2.0 | [LICENSE](https://github.com/disgoorg/omit/blob/v1.0.0/LICENSE) |
 | `github.com/disgoorg/snowflake/v2` | v2.0.3 | Apache-2.0 | [LICENSE](https://github.com/disgoorg/snowflake/blob/v2.0.3/LICENSE) |
 | `github.com/gorilla/websocket` | v1.5.3 | BSD-2-Clause | [LICENSE](https://github.com/gorilla/websocket/blob/v1.5.3/LICENSE) |
 | `github.com/kazzmir/opus-go` | v1.7.0 | BSD-3-Clause | [LICENSE](https://github.com/kazzmir/opus-go/blob/v1.7.0/LICENSE) |
-| `github.com/klauspost/compress` | v1.18.4 | Apache-2.0 | [LICENSE](https://github.com/klauspost/compress/blob/v1.18.4/LICENSE) |
-| `github.com/klauspost/compress` (`internal/snapref`) | v1.18.4 | BSD-3-Clause | [LICENSE](https://github.com/klauspost/compress/blob/v1.18.4/internal/snapref/LICENSE) |
-| `github.com/klauspost/compress` (`zstd/internal/xxhash`) | v1.18.4 | MIT | [LICENSE.txt](https://github.com/klauspost/compress/blob/v1.18.4/zstd/internal/xxhash/LICENSE.txt) |
+| `github.com/klauspost/compress` | v1.19.0 | Apache-2.0 | [LICENSE](https://github.com/klauspost/compress/blob/v1.19.0/LICENSE) |
+| `github.com/klauspost/compress` (`internal/snapref`) | v1.19.0 | BSD-3-Clause | [LICENSE](https://github.com/klauspost/compress/blob/v1.19.0/internal/snapref/LICENSE) |
+| `github.com/klauspost/compress` (`zstd/internal/xxhash`) | v1.19.0 | MIT | [LICENSE.txt](https://github.com/klauspost/compress/blob/v1.19.0/zstd/internal/xxhash/LICENSE.txt) |
 | `github.com/pion/opus` | v0.1.0 | MIT | [LICENSE](https://github.com/pion/opus/blob/v0.1.0/LICENSE) |
 | `github.com/sasha-s/go-csync` | v0.0.0-20240107134140-fcbab37b09ad | Apache-2.0 | [LICENSE](https://github.com/sasha-s/go-csync/blob/fcbab37b09ad/LICENSE) |
 | `github.com/thomas-vilte/dave-go` | v0.5.1 | Apache-2.0 | [LICENSE](https://github.com/thomas-vilte/dave-go/blob/v0.5.1/LICENSE) |
@@ -37,7 +37,7 @@
 
 - テスト専用の依存（`stretchr/testify`, `davecgh/go-spew`, `pmezard/go-difflib` など）は
   バイナリに含まれないため省略している。
-- Apache-2.0 の依存には `NOTICE` ファイルが同梱されていない（2026-11-03 時点で確認済み）ため、
+- Apache-2.0 の依存には `NOTICE` ファイルが同梱されていない（2026-12-01 時点で確認済み）ため、
   Apache-2.0 第4条(d) の追加保持義務は発生しない。
 - 依存はいずれも改変せず、`go.mod` 記載のとおりに利用している。
 

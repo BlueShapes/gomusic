@@ -20,6 +20,14 @@ const (
 	MaxPacketSize = 1275
 )
 
+// FrameReader yields Discord-ready Opus packets from a recording or stream.
+type FrameReader interface {
+	ReadPacket() ([]byte, error)
+	Seek(time.Duration) error
+	Position() time.Duration
+	Close() error
+}
+
 // PacketDuration returns the play duration of an opus packet from its TOC byte
 // (RFC 6716 3.1). Discord requires 20ms frames, so passthrough playback has to
 // check this instead of trusting the source.

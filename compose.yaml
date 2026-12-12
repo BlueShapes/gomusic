@@ -1,11 +1,7 @@
 ---
 services:
   gomusic:
-    build:
-      context: .
-      args:
-        # bump deliberately; roll back by changing this one line
-        YTDLP_VERSION: "2026.08.19"
+    build: .
     image: gomusic:latest
     restart: unless-stopped
     # SIGTERM handling relies on hitting PID 1; tini (init) reaps orphaned
@@ -22,6 +18,7 @@ services:
       # everything the bot owns lives in one host directory:
       #   ./data/config.toml  ->  /app/config.toml
       #   ./data/cache/       ->  /app/cache
+      #   ./data/state/       ->  /app/state (guild volumes and user playsets)
       # create it first on the host (a missing bind source is created as root):
       #   mkdir -p data
       - ./data:/app

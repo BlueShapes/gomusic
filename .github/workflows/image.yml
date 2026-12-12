@@ -18,10 +18,6 @@ on:
       - .github/workflows/image.yml
   workflow_dispatch:
 
-env:
-  # keep in sync with the Dockerfile default
-  YTDLP_VERSION: "2026.08.19"
-
 permissions: {}
 
 concurrency:
@@ -80,8 +76,6 @@ jobs:
       - uses: docker/build-push-action@v6.19.2
         with:
           context: .
-          build-args: |
-            YTDLP_VERSION=${{ env.YTDLP_VERSION }}
           platforms: linux/amd64,linux/arm64
           # PRs only validate that the image builds
           push: ${{ github.event_name != 'pull_request' }}
