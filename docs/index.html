@@ -381,7 +381,7 @@ concurrency = 2                  # 同時に走る yt-dlp/ffmpeg の本数</code
 <p>
   <code>Dockerfile</code> は2ステージ構成。ビルド側は <code>CGO_ENABLED=0</code> の静的バイナリ
   （dave-go / pion-opus / kazzmir-opus-go はいずれも cgo 非依存）、実行側は
-  <code>node:24-bookworm-slim</code> + ffmpeg + <code>yt-dlp_linux</code>。
+  <code>node:26-bookworm-slim</code> + ffmpeg + <code>yt-dlp_linux</code>。
 </p>
 <pre><code>mkdir -p data                        # 先に作る（無いと root 所有で作られる）
 docker compose build
@@ -403,7 +403,7 @@ docker compose logs -f</code></pre>
 <table>
   <thead><tr><th>構成要素</th><th>内容</th></tr></thead>
   <tbody>
-    <tr><td>ベース</td><td><code>node:24-bookworm-slim</code>（LTS・maintenance、Debian 12 固定）</td></tr>
+    <tr><td>ベース</td><td><code>node:26-bookworm-slim</code>（LTS、Debian 12 固定）</td></tr>
     <tr><td>yt-dlp</td><td>公式 PyInstaller バイナリ（<code>yt-dlp_linux</code> / <code>yt-dlp_linux_aarch64</code>）。
       EJS スクリプト同梱なので <strong>python 不要</strong>。<code>YTDLP_VERSION</code> でピン留め</td></tr>
     <tr><td>JS ランタイム</td><td>ベースイメージの node をそのまま使用（<code>--js-runtimes node</code> は既定の <code>extra_args</code> に設定済み）</td></tr>

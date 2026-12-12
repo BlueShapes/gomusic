@@ -20,7 +20,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
 # node is here to be yt-dlp's JS runtime for YouTube's EJS challenges.
 # yt-dlp's PyInstaller binaries bundle the EJS scripts themselves, so python is
 # not needed at runtime.
-FROM node:24-bookworm-slim
+FROM node:26-bookworm-slim
 
 ARG TARGETARCH
 # Pin this: bump it deliberately, and roll back by changing one line.
